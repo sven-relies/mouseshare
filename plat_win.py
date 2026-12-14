@@ -1,0 +1,361 @@
+"""Windows input capture (low-level hooks) and injection (SendInput).
+
+Pure ctypes: no extra packages needed on Windows.
+"""
+
+import ctypes
+import threading
+import time
+import traceback
+from ctypes import wintypes as W
+
+from keymap import NAME_TO_WIN, WIN_TO_NAME, WIN_VK_KEYS, WIN_VK_TO_NAME
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+ULONG_PTR = ctypes.c_size_t
+LRESULT = ctypes.c_ssize_t
+
+# Use real pixels, not DPI-scaled ones, so hooks, cursor and screen sizes agree.
+try:
+    user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    if not user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+        raise OSError
+except (AttributeError, OSError):
+    try:
+        ctypes.WinDLL("shcore").SetProcessDpiAwareness(2)
+    except (AttributeError, OSError):
+        user32.SetProcessDPIAware()
+
+
+class MSLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("pt", W.POINT), ("mouseData", W.DWORD), ("flags", W.DWORD),
+                ("time", W.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("vkCode", W.DWORD), ("scanCode", W.DWORD), ("flags", W.DWORD),
+                ("time", W.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", W.LONG), ("dy", W.LONG), ("mouseData", W.DWORD),
+                ("dwFlags", W.DWORD), ("time", W.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", W.WORD), ("wScan", W.WORD), ("dwFlags", W.DWORD),
+                ("time", W.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", W.DWORD), ("wParamL", W.WORD), ("wParamH", W.WORD)]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [("type", W.DWORD), ("u", _INPUTUNION)]
+
+
+HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, W.WPARAM, W.LPARAM)
+
+user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, W.HINSTANCE, W.DWORD]
+user32.SetWindowsHookExW.restype = W.HHOOK
+user32.CallNextHookEx.argtypes = [W.HHOOK, ctypes.c_int, W.WPARAM, W.LPARAM]
+user32.CallNextHookEx.restype = LRESULT
+user32.GetMessageW.argtypes = [ctypes.POINTER(W.MSG), W.HWND, W.UINT, W.UINT]
+user32.GetMessageW.restype = W.BOOL
+user32.TranslateMessage.argtypes = [ctypes.POINTER(W.MSG)]
+user32.DispatchMessageW.argtypes = [ctypes.POINTER(W.MSG)]
+user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+user32.GetCursorPos.argtypes = [ctypes.POINTER(W.POINT)]
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.SendInput.argtypes = [W.UINT, ctypes.c_void_p, ctypes.c_int]
+user32.SendInput.restype = W.UINT
+user32.OpenClipboard.argtypes = [W.HWND]
+user32.GetClipboardData.argtypes = [W.UINT]
+user32.GetClipboardData.restype = W.HANDLE
+user32.SetClipboardData.argtypes = [W.UINT, W.HANDLE]
+user32.SetClipboardData.restype = W.HANDLE
+user32.PostThreadMessageW.argtypes = [W.DWORD, W.UINT, W.WPARAM, W.LPARAM]
+user32.UnhookWindowsHookEx.argtypes = [W.HHOOK]
+kernel32.GetCurrentThreadId.restype = W.DWORD
+kernel32.GetModuleHandleW.argtypes = [W.LPCWSTR]
+kernel32.GetModuleHandleW.restype = W.HMODULE
+kernel32.GlobalAlloc.argtypes = [W.UINT, ctypes.c_size_t]
+kernel32.GlobalAlloc.restype = W.HGLOBAL
+kernel32.GlobalLock.argtypes = [W.HGLOBAL]
+kernel32.GlobalLock.restype = ctypes.c_void_p
+kernel32.GlobalUnlock.argtypes = [W.HGLOBAL]
+kernel32.GlobalFree.argtypes = [W.HGLOBAL]
+
+WH_KEYBOARD_LL, WH_MOUSE_LL = 13, 14
+WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x100, 0x101, 0x104, 0x105
+WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOUSEHWHEEL = 0x200, 0x20A, 0x20E
+WM_XBUTTONDOWN, WM_XBUTTONUP = 0x20B, 0x20C
+BUTTON_MSGS = {
+    0x201: ("left", True), 0x202: ("left", False),
+    0x204: ("right", True), 0x205: ("right", False),
+    0x207: ("middle", True), 0x208: ("middle", False),
+}
+SM_CXSCREEN, SM_CYSCREEN = 0, 1
+SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 76, 77, 78, 79
+
+MOUSEEVENTF_MOVE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_VIRTUALDESK = 0x1, 0x8000, 0x4000
+MOUSEEVENTF_WHEEL, MOUSEEVENTF_HWHEEL = 0x800, 0x1000
+BUTTON_FLAGS = {  # name: (down flag, up flag, mouseData)
+    "left": (0x2, 0x4, 0), "right": (0x8, 0x10, 0), "middle": (0x20, 0x40, 0),
+    "x1": (0x80, 0x100, 1), "x2": (0x80, 0x100, 2),
+}
+KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE = 0x1, 0x2, 0x8
+CF_UNICODETEXT = 13
+
+
+def _virtual_bounds():
+    x = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+    y = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+    w = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
+    h = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+    return [x, y, x + w, y + h]
+
+
+def _open_clipboard():
+    for _ in range(10):
+        if user32.OpenClipboard(None):
+            return True
+        time.sleep(0.02)
+    return False
+
+
+class WinPlatform:
+    name = "windows"
+
+    def __init__(self):
+        self.handler = None
+        self.frozen = None
+        self._error = None
+
+    # ---- general ----
+    def screen_bounds(self):
+        return _virtual_bounds()
+
+    def get_clipboard(self):
+        if not _open_clipboard():
+            return None
+        try:
+            handle = user32.GetClipboardData(CF_UNICODETEXT)
+            if not handle:
+                return None
+            ptr = kernel32.GlobalLock(handle)
+            if not ptr:
+                return None
+            try:
+                return ctypes.wstring_at(ptr)
+            finally:
+                kernel32.GlobalUnlock(handle)
+        finally:
+            user32.CloseClipboard()
+
+    def set_clipboard(self, text):
+        data = ctypes.create_unicode_buffer(text)
+        size = ctypes.sizeof(data)
+        if not _open_clipboard():
+            return
+        try:
+            user32.EmptyClipboard()
+            handle = kernel32.GlobalAlloc(0x0002, size)  # GMEM_MOVEABLE
+            if not handle:
+                return
+            ptr = kernel32.GlobalLock(handle)
+            ctypes.memmove(ptr, data, size)
+            kernel32.GlobalUnlock(handle)
+            if not user32.SetClipboardData(CF_UNICODETEXT, handle):
+                kernel32.GlobalFree(handle)
+        finally:
+            user32.CloseClipboard()
+
+    def injector(self):
+        return WinInjector()
+
+    # ---- capture (server side) ----
+    def ensure_permissions(self, capture):
+        return []  # Windows needs no extra permission
+
+    def open_permission_settings(self):
+        pass
+
+    def start_capture(self, handler):
+        self.handler = handler
+        self._error = None
+        ready = threading.Event()
+        threading.Thread(target=self._hook_thread, args=(ready,), daemon=True).start()
+        ready.wait(5)
+        if self._error:
+            raise RuntimeError(self._error)
+
+    def _hook_thread(self, ready):
+        # Keep references to the callbacks, or Python frees them.
+        self._mouse_cb = HOOKPROC(self._mouse_proc)
+        self._key_cb = HOOKPROC(self._key_proc)
+        self._tid = kernel32.GetCurrentThreadId()
+        hmod = kernel32.GetModuleHandleW(None)
+        mh = user32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_cb, hmod, 0)
+        kh = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._key_cb, hmod, 0)
+        if not mh or not kh:
+            self._error = "Kan geen muis/toetsenbord-hooks installeren (fout %d)" % ctypes.get_last_error()
+            for h in (mh, kh):
+                if h:
+                    user32.UnhookWindowsHookEx(h)
+            ready.set()
+            return
+        ready.set()
+        msg = W.MSG()
+        try:
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            user32.UnhookWindowsHookEx(mh)
+            user32.UnhookWindowsHookEx(kh)
+
+    def stop_capture(self):
+        self.frozen = None
+        tid, self._tid = getattr(self, "_tid", None), None
+        if tid:
+            user32.PostThreadMessageW(tid, 0x0012, 0, 0)  # WM_QUIT
+
+    def _mouse_proc(self, code, wparam, lparam):
+        if code == 0:
+            try:
+                data = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                if self._mouse(wparam, data):
+                    return 1
+            except Exception:
+                traceback.print_exc()
+        return user32.CallNextHookEx(None, code, wparam, lparam)
+
+    def _key_proc(self, code, wparam, lparam):
+        if code == 0:
+            try:
+                data = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                if self._key(wparam, data):
+                    return 1
+            except Exception:
+                traceback.print_exc()
+        return user32.CallNextHookEx(None, code, wparam, lparam)
+
+    def _mouse(self, msg, d):
+        h = self.handler
+        if msg == WM_MOUSEMOVE:
+            x, y = d.pt.x, d.pt.y
+            frozen = self.frozen
+            if frozen:
+                dx, dy = x - frozen[0], y - frozen[1]
+                if dx == 0 and dy == 0:
+                    return True
+                return h.on_move(x, y, dx, dy)
+            return h.on_move(x, y, 0, 0)
+        if msg in BUTTON_MSGS:
+            button, down = BUTTON_MSGS[msg]
+            return h.on_button(button, down)
+        if msg in (WM_XBUTTONDOWN, WM_XBUTTONUP):
+            which = (d.mouseData >> 16) & 0xFFFF
+            return h.on_button("x1" if which == 1 else "x2", msg == WM_XBUTTONDOWN)
+        if msg in (WM_MOUSEWHEEL, WM_MOUSEHWHEEL):
+            delta = ctypes.c_short((d.mouseData >> 16) & 0xFFFF).value
+            if msg == WM_MOUSEWHEEL:
+                return h.on_scroll(0, delta)
+            return h.on_scroll(delta, 0)
+        return h.is_remote()
+
+    def _key(self, msg, d):
+        down = msg in (WM_KEYDOWN, WM_SYSKEYDOWN)
+        ext = bool(d.flags & 0x1)
+        name = (
+            WIN_VK_TO_NAME.get(d.vkCode)
+            or WIN_TO_NAME.get((d.scanCode, ext))
+            or WIN_TO_NAME.get((d.scanCode, not ext))
+        )
+        return self.handler.on_key(name, down)
+
+    def freeze_cursor(self):
+        # Park the cursor in the middle of the main screen: from there every
+        # (suppressed) movement still shows up as a delta in the hook.
+        cx = user32.GetSystemMetrics(SM_CXSCREEN) // 2
+        cy = user32.GetSystemMetrics(SM_CYSCREEN) // 2
+        user32.SetCursorPos(cx, cy)
+        p = W.POINT()
+        user32.GetCursorPos(ctypes.byref(p))
+        self.frozen = (p.x, p.y)
+
+    def unfreeze_cursor(self, x, y):
+        self.frozen = None
+        user32.SetCursorPos(int(x), int(y))
+
+
+class WinInjector:
+    """Replays events received from the server on this Windows PC."""
+
+    def __init__(self):
+        self.keys = set()
+        self.buttons = set()
+
+    @staticmethod
+    def _send(inp):
+        user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+    def _mouse(self, flags, dx=0, dy=0, data=0):
+        inp = INPUT(type=0)
+        inp.mi = MOUSEINPUT(dx, dy, data & 0xFFFFFFFF, flags, 0, 0)
+        self._send(inp)
+
+    def move(self, x, y):
+        vx, vy, vx2, vy2 = _virtual_bounds()
+        nx = int(round((x - vx) * 65535.0 / max(1, vx2 - vx - 1)))
+        ny = int(round((y - vy) * 65535.0 / max(1, vy2 - vy - 1)))
+        self._mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny)
+
+    def button(self, name, down):
+        if name not in BUTTON_FLAGS:
+            return
+        down_flag, up_flag, data = BUTTON_FLAGS[name]
+        if down:
+            self.buttons.add(name)
+        else:
+            self.buttons.discard(name)
+        self._mouse(down_flag if down else up_flag, data=data)
+
+    def scroll(self, dx, dy):
+        dx, dy = int(round(dx)), int(round(dy))
+        if dy:
+            self._mouse(MOUSEEVENTF_WHEEL, data=dy)
+        if dx:
+            self._mouse(MOUSEEVENTF_HWHEEL, data=dx)
+
+    def key(self, name, down):
+        inp = INPUT(type=1)
+        if name in WIN_VK_KEYS:
+            flags = KEYEVENTF_EXTENDEDKEY if name == "numlock" else 0
+            inp.ki = KEYBDINPUT(WIN_VK_KEYS[name], 0, flags | (0 if down else KEYEVENTF_KEYUP), 0, 0)
+        elif name in NAME_TO_WIN:
+            scan, ext = NAME_TO_WIN[name]
+            flags = KEYEVENTF_SCANCODE | (KEYEVENTF_EXTENDEDKEY if ext else 0)
+            inp.ki = KEYBDINPUT(0, scan, flags | (0 if down else KEYEVENTF_KEYUP), 0, 0)
+        else:
+            return
+        if down:
+            self.keys.add(name)
+        else:
+            self.keys.discard(name)
+        self._send(inp)
+
+    def release_all(self):
+        for b in list(self.buttons):
+            self.button(b, False)
+        for k in list(self.keys):
+            self.key(k, False)

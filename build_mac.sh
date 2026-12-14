@@ -1,0 +1,52 @@
+#!/bin/bash
+# Builds dist/mouseshare.app and dist/mouseshare-<version>-mac.dmg
+# Needs a Python 3 with Tk, e.g. Homebrew: brew install python@3.13 python-tk@3.13
+set -euo pipefail
+cd "$(dirname "$0")"
+
+VERSION=$(sed -n 's/^VERSION = "\(.*\)"/\1/p' app.py)
+PYTHON=${PYTHON:-$(command -v python3.13 || command -v python3)}
+VENV=build/venv-mac
+
+echo "==> mouseshare $VERSION bouwen met $PYTHON"
+"$PYTHON" -c "import tkinter" || { echo "Deze Python heeft geen Tk. Installeer: brew install python-tk@3.13"; exit 1; }
+[ -x "$VENV/bin/python" ] || "$PYTHON" -m venv "$VENV"
+"$VENV/bin/pip" install -q --upgrade pip
+"$VENV/bin/pip" install -q -r requirements.txt pyinstaller
+
+echo "==> Tests"
+"$VENV/bin/python" selftest.py
+
+echo "==> App bouwen"
+rm -rf dist/mouseshare.app dist/mouseshare build/pyinstaller
+"$VENV/bin/pyinstaller" --noconfirm --clean --windowed \
+    --name mouseshare \
+    --icon "$PWD/assets/icon.icns" \
+    --osx-bundle-identifier local.mouseshare \
+    --exclude-module plat_win \
+    --workpath build/pyinstaller --specpath build \
+    --distpath dist \
+    app.py
+
+PLIST=dist/mouseshare.app/Contents/Info.plist
+plutil -replace CFBundleShortVersionString -string "$VERSION" "$PLIST"
+plutil -replace CFBundleVersion -string "$VERSION" "$PLIST"
+plutil -replace LSMinimumSystemVersion -string "11.0" "$PLIST"
+# Ad-hoc signature (no Apple developer account). macOS ties the permissions
+# (Accessibility / Input Monitoring) to it: after a rebuild, grant them again.
+codesign --force --deep --sign - dist/mouseshare.app
+
+echo "==> Controle: start de gebouwde app"
+dist/mouseshare.app/Contents/MacOS/mouseshare --smoke-test
+
+echo "==> DMG maken"
+STAGE=build/dmg
+rm -rf "$STAGE" && mkdir -p "$STAGE"
+cp -R dist/mouseshare.app "$STAGE/"
+ln -s /Applications "$STAGE/Programma's"
+DMG="dist/mouseshare-$VERSION-mac.dmg"
+rm -f "$DMG"
+hdiutil create -quiet -volname "mouseshare $VERSION" -srcfolder "$STAGE" -format UDZO "$DMG"
+rm -rf dist/mouseshare  # PyInstaller's intermediate folder
+
+echo "==> Klaar: $DMG"

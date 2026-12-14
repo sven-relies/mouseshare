@@ -1,0 +1,71 @@
+# mouseshare
+
+Eén muis en toetsenbord voor je Mac én je Windows-pc. Beweeg de muis over de rand
+van het scherm en hij gaat verder op de andere computer; het toetsenbord gaat mee.
+
+## Installeren
+
+**Mac**: open `mouseshare-1.0.0-mac.dmg` en sleep **mouseshare** naar **Programma's**.
+Bij de eerste keer Start vraagt macOS om toestemming: zet mouseshare aan bij
+*Systeeminstellingen > Privacy en beveiliging > Toegankelijkheid* (en
+*Invoermonitoring* als de muis aan de Mac zit). Sluit mouseshare daarna af en open
+het opnieuw.
+
+**Windows**: start `mouseshare-1.0.0-windows-setup.exe` en klik door de installatie.
+De installer zet mouseshare in het Startmenu en regelt de Windows Firewall.
+
+> Omdat de apps niet bij Apple/Microsoft geregistreerd zijn, waarschuwt je computer
+> misschien de eerste keer. Mac: rechtsklik op de app > *Open*. Windows (SmartScreen):
+> *Meer informatie* > *Toch uitvoeren*.
+
+## Gebruiken
+
+1. Open mouseshare op **beide** computers.
+2. Op de computer **met** muis en toetsenbord: kies *"heeft de muis en het toetsenbord"*
+   en waar de andere computer staat (links/rechts/boven/onder).
+3. Op de andere computer: kies *"wordt bestuurd"* en typ het IP-adres dat de eerste
+   computer laat zien.
+4. Vul op beide hetzelfde wachtwoord in en klik **Start**.
+
+Vink *Automatisch starten bij inloggen* aan, dan hoef je dit nooit meer te doen.
+Het venster sluiten laat mouseshare op de achtergrond doorwerken; **Afsluiten** stopt het.
+
+- Cmd en Ctrl worden omgewisseld tussen Mac en Windows (Cmd+C op de Mac = Ctrl+C op Windows)
+- Gekopieerde tekst gaat mee naar het andere scherm
+- Alles is versleuteld met je wachtwoord
+- **Ctrl+Alt+Shift+L** springt direct naar het andere scherm en terug
+
+## Installers bouwen
+
+**Mac** (maakt `dist/mouseshare-<versie>-mac.dmg`):
+```sh
+brew install python@3.13 python-tk@3.13   # eenmalig
+./build_mac.sh
+```
+
+**Windows** (maakt `dist\mouseshare-<versie>-windows-setup.exe`): installeer Python 3
+van python.org (vink *Add to PATH* aan), kopieer deze map naar de pc en dubbelklik
+`build_windows.bat`. Inno Setup wordt automatisch geïnstalleerd.
+
+**Beide automatisch via GitHub**: zet deze map in een GitHub-repository en start de
+workflow *build* (tabblad Actions). De installers staan daarna bij de run onder
+*Artifacts*.
+
+Versie ophogen: pas `VERSION` aan in `app.py`.
+
+## Bekende beperkingen
+- Gebruik op beide computers dezelfde toetsenbordindeling.
+- Op Windows krijgen vensters die als administrator draaien (bijv. Taakbeheer) geen
+  invoer van mouseshare.
+- macOS blokkeert het toetsenbord in wachtwoordvelden ("Secure Input").
+- Na het opnieuw bouwen van de Mac-app moet je de toestemmingen opnieuw geven.
+- De Mac-app is gebouwd voor Apple Silicon (M1 en nieuwer).
+- Trackpad-gebaren (vegen, knijpen) gaan niet mee; scrollen wel.
+
+## Voor ontwikkelaars
+- `app.py`: de app met venster (dit zit in de installers)
+- `mouseshare.py`: de engine, ook als opdrachtregel-tool te gebruiken
+  (`python mouseshare.py server --edge right` / `client --server <ip>`)
+- `plat_mac.py` / `plat_win.py`: muis en toetsenbord per besturingssysteem
+- `net.py`: verbinding, wachtwoord en versleuteling
+- Tests: `python selftest.py`

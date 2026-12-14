@@ -1,0 +1,72 @@
+@echo off
+rem Builds dist\mouseshare-<version>-windows-setup.exe
+rem Needs: Python 3 from python.org (with "Add to PATH"). Inno Setup is installed automatically via winget.
+setlocal EnableDelayedExpansion
+cd /d "%~dp0"
+
+for /f "tokens=3 delims= " %%v in ('findstr /b /c:"VERSION = " app.py') do set VERSION=%%~v
+echo ==^> mouseshare %VERSION% bouwen
+
+set PY=
+where py >nul 2>nul && set PY=py -3
+if not defined PY where python >nul 2>nul && set PY=python
+if not defined PY (
+  echo Python niet gevonden. Installeer Python 3 van https://www.python.org en vink "Add to PATH" aan.
+  goto :fail
+)
+
+set VENV=build\venv-win
+if not exist %VENV%\Scripts\python.exe (
+  %PY% -m venv %VENV% || goto :fail
+)
+%VENV%\Scripts\python -m pip install -q --upgrade pip pyinstaller || goto :fail
+
+echo ==^> Tests
+%VENV%\Scripts\python selftest.py || goto :fail
+
+echo ==^> App bouwen
+if exist dist\mouseshare rmdir /s /q dist\mouseshare
+%VENV%\Scripts\pyinstaller --noconfirm --clean --windowed ^
+  --name mouseshare ^
+  --icon "%CD%\assets\icon.ico" ^
+  --add-data "%CD%\assets\icon.ico;assets" ^
+  --exclude-module plat_mac --exclude-module Quartz ^
+  --workpath build\pyinstaller --specpath build --distpath dist ^
+  app.py || goto :fail
+
+echo ==^> Controle: start de gebouwde app
+del "%APPDATA%\mouseshare\mouseshare.log" >nul 2>nul
+dist\mouseshare\mouseshare.exe --smoke-test
+findstr /c:"smoke test ok" "%APPDATA%\mouseshare\mouseshare.log" >nul || (
+  echo De gebouwde app start niet goed. Zie %APPDATA%\mouseshare\mouseshare.log
+  goto :fail
+)
+
+echo ==^> Installer maken
+set ISCC=
+for %%p in ("%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" "%ProgramFiles%\Inno Setup 6\ISCC.exe" "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe") do (
+  if exist %%p set ISCC=%%p
+)
+if not defined ISCC (
+  echo Inno Setup installeren via winget...
+  winget install --id JRSoftware.InnoSetup -e --silent --accept-source-agreements --accept-package-agreements
+  for %%p in ("%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" "%ProgramFiles%\Inno Setup 6\ISCC.exe" "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe") do (
+    if exist %%p set ISCC=%%p
+  )
+)
+if not defined ISCC (
+  echo Inno Setup niet gevonden. Installeer het van https://jrsoftware.org/isdl.php en start dit script opnieuw.
+  goto :fail
+)
+!ISCC! /Q /DAppVersion=%VERSION% installer.iss || goto :fail
+
+echo.
+echo ==^> Klaar: dist\mouseshare-%VERSION%-windows-setup.exe
+if not defined CI pause
+exit /b 0
+
+:fail
+echo.
+echo BOUWEN MISLUKT.
+if not defined CI pause
+exit /b 1
