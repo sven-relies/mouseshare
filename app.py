@@ -8,12 +8,13 @@ import json
 import os
 import queue
 import socket
+import subprocess
 import sys
 import threading
 import time
 
 APP_NAME = "mouseshare"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 FROZEN = getattr(sys, "frozen", False)
 INSTANCE_PORT = 24851  # localhost-only: keeps the app single and lets a 2nd launch show the window
 AUTO = "Automatisch zoeken"
@@ -65,7 +66,7 @@ RECV_DIR = os.path.join(data_dir(), "ontvangen")
 EDGES = [("rechts", "right"), ("links", "left"), ("boven", "top"), ("onder", "bottom")]
 DEFAULTS = {"role": "server", "edge": "right", "host": "", "server_name": "", "swap": True,
             "invert_scroll": False, "hide_cursor": True, "key": "", "port": DEFAULT_PORT,
-            "auto_update": True}
+            "auto_update": True, "notifications": True, "lock_sync": True}
 UPDATE_EVERY_MS = 6 * 3600 * 1000
 
 
@@ -152,14 +153,16 @@ MAC_PLIST_TEMPLATE = """<?xml version="1.0" encoding="UTF-8"?>
 # ---------------------------------------------------------------- window
 
 class App:
-    def __init__(self, root, autostart_launch, instance_sock=None, with_tray=True):
+    def __init__(self, root, autostart_launch, instance_sock=None, with_tray=True, first_run_prompt=True):
         self.root = root
         self.plat = load_platform()
+        first_run = not os.path.exists(CONFIG_PATH)
         self.cfg = load_config()
         self.engine = None
         self.thread = None
         self.events = queue.Queue()
         self.connected = False
+        self.told_connected = None  # peer name of the last "connected" notification
         self.finder = None
         self.choice_map = {}
 
@@ -199,6 +202,8 @@ class App:
         if autostart_launch and self.cfg["key"]:
             self.start()
             root.after(300, self.hide)
+        elif first_run and first_run_prompt:
+            root.after(300, self._first_run)
 
     # ---- layout ----
     def _build(self):
@@ -290,6 +295,17 @@ class App:
             self.update_btn.state(["disabled"])
         row += 1
 
+        self.notifications = tk.BooleanVar(value=c["notifications"])
+        ttk.Checkbutton(f, text="Meldingen tonen (verbonden, verbinding kwijt, updates)",
+                        variable=self.notifications, command=self._on_general).grid(
+            row=row, column=0, columnspan=2, sticky="w")
+        row += 1
+        self.lock_sync = tk.BooleanVar(value=c["lock_sync"])
+        self.lock_sync_cb = ttk.Checkbutton(f, text="Samen vergrendelen en wakker worden",
+                                            variable=self.lock_sync)
+        self.lock_sync_cb.grid(row=row, column=0, columnspan=2, sticky="w")
+        row += 1
+
         buttons = ttk.Frame(f)
         buttons.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(14, 0))
         self.start_btn = ttk.Button(buttons, text="Start", command=self.toggle)
@@ -307,10 +323,11 @@ class App:
         row += 1
         paste = "Cmd" if sys.platform == "darwin" else "Ctrl"
         ttk.Label(f, foreground="gray", justify="left", text=(
-            "Kopieer tekst of bestanden en plak ze op de andere computer (%s+V).\n"
+            "Kopieer tekst, afbeeldingen of bestanden en plak ze op de andere computer (%s+V).\n"
             "Sneltoets Ctrl+Alt+Shift+L: direct naar het andere scherm en terug." % paste)).grid(
             row=row, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self.inputs = [child for frame in (box, s, cl) for child in frame.winfo_children()]
+        self.inputs.append(self.lock_sync_cb)
 
     def _on_role(self):
         if self.role.get() == "server":
@@ -340,6 +357,62 @@ class App:
     def _on_auto_update(self):
         self.cfg["auto_update"] = self.auto_update.get()
         save_config(self.cfg)
+
+    def _on_general(self):
+        self.cfg["notifications"] = self.notifications.get()
+        save_config(self.cfg)
+
+    def notify(self, text):
+        if self.tray and self.cfg.get("notifications", True):
+            try:
+                self.tray.notify(APP_NAME, text)
+            except Exception as e:  # a notification is never worth a crash
+                print("melding mislukt: %r" % e)
+
+    def _first_run(self):
+        """First start: ask the one question that decides the whole setup."""
+        self.show()
+        has_mouse = messagebox.askyesno(
+            APP_NAME,
+            "Welkom bij mouseshare!\n\n"
+            "Zitten de muis en het toetsenbord die je wilt delen aan DEZE computer?\n\n"
+            "Ja = deze computer deelt zijn muis en toetsenbord.\n"
+            "Nee = deze computer wordt bestuurd vanaf de andere.")
+        self.role.set("server" if has_mouse else "client")
+        self._on_role()
+        self.cfg["role"] = self.role.get()
+        save_config(self.cfg)
+        messagebox.showinfo(
+            APP_NAME,
+            "Kies nu een wachtwoord en druk op Start.\n\n"
+            "Gebruik op de andere computer hetzelfde wachtwoord en kies daar het andere antwoord. "
+            "De computers vinden elkaar vanzelf op het netwerk.")
+
+    def _ask_permissions(self, missing):
+        """Mac: explain exactly which switch is missing and offer a restart afterwards."""
+        self.show()
+        steps = "\n".join("  • %s" % m for m in missing)
+        messagebox.showinfo(
+            APP_NAME,
+            "macOS moet mouseshare eerst toestemming geven voor:\n%s\n\n"
+            "Er opent nu Systeeminstellingen > Privacy en beveiliging. Zet daar het schakelaartje "
+            "bij mouseshare aan (staat mouseshare er niet tussen? Klik dan op + en kies mouseshare "
+            "in de map Programma's).\n\n"
+            "Staat het al aan maar werkt het toch niet? Zet het uit en weer aan." % steps)
+        self.plat.open_permission_settings(missing[0])
+        if FROZEN and sys.platform == "darwin" and messagebox.askyesno(
+                APP_NAME, "Heb je het aangezet? macOS laat het pas werken na een herstart van "
+                          "mouseshare.\n\nNu opnieuw starten?"):
+            self.restart()
+
+    def restart(self):
+        app = os.path.abspath(os.path.join(os.path.dirname(sys.executable), "..", ".."))
+        if sys.platform == "darwin" and app.endswith(".app"):
+            subprocess.Popen(["/bin/sh", "-c", 'sleep 2; open "$0"', app], start_new_session=True)
+        elif sys.platform == "win32":
+            subprocess.Popen(["cmd", "/c", "timeout /t 2 >nul & start \"\" \"%s\"" % sys.executable],
+                             creationflags=0x08000000)  # CREATE_NO_WINDOW
+        self.quit()
 
     # ---- updates ----
     def _auto_check(self):
@@ -379,6 +452,8 @@ class App:
             return
         if not manual and self.cfg.get("skip_version") == release["version"]:
             return
+        if not manual:
+            self.notify("Nieuwe versie %s beschikbaar." % release["version"])
         self.show()
         notes = release["notes"].strip()
         if len(notes) > 900:
@@ -483,7 +558,19 @@ class App:
         if connected != self.connected:
             self.connected = connected
             self._update_tray(self.status.get())
+            if connected:
+                peer = getattr(self.engine, "peer_name", None) or "de andere computer"
+                if peer != self.told_connected:  # no repeat after a short hiccup
+                    self.notify("Verbonden met %s." % peer)
+                self.told_connected = peer
+            else:
+                self.root.after(5000, self._maybe_notify_lost)
         self.root.after(100, self._poll)
+
+    def _maybe_notify_lost(self):
+        if self.engine and not self.connected and self.told_connected:
+            self.notify("Verbinding met %s kwijt. mouseshare probeert het opnieuw." % self.told_connected)
+            self.told_connected = None
 
     def _show_log(self, text):
         self.status.set(text)
@@ -535,6 +622,8 @@ class App:
         c["swap"] = self.swap.get()
         c["invert_scroll"] = self.invert.get()
         c["hide_cursor"] = self.hide_cursor.get()
+        c["notifications"] = self.notifications.get()
+        c["lock_sync"] = self.lock_sync.get()
         pw = self.password.get()
         if pw:
             if len(pw) < 8:
@@ -552,26 +641,21 @@ class App:
 
         missing = self.plat.ensure_permissions(capture=c["role"] == "server")
         if missing:
-            self.show()
-            messagebox.showinfo(
-                APP_NAME,
-                "macOS moet mouseshare eerst toestemming geven.\n\n"
-                "Zet mouseshare aan bij Systeeminstellingen > Privacy en beveiliging > %s.\n\n"
-                "Sluit mouseshare daarna af en open het opnieuw." % " en ".join(missing))
-            self.plat.open_permission_settings()
+            self._ask_permissions(missing)
             return
 
         key = bytes.fromhex(c["key"])
         if c["role"] == "server":
             self.plat.hide_cursor = c["hide_cursor"]
             self.engine = Server(self.plat, c["edge"], key, c["port"], swap=c["swap"],
-                                 invert_scroll=c["invert_scroll"], log=self.log, recv_dir=RECV_DIR)
+                                 invert_scroll=c["invert_scroll"], log=self.log, recv_dir=RECV_DIR,
+                                 lock_sync=c["lock_sync"])
         else:
             if self.finder is None and not c["host"]:
                 self.finder = Finder()
             self.engine = Client(self.plat, c["host"], c["port"], key, log=self.log,
                                  server_name=c["server_name"] or None, recv_dir=RECV_DIR,
-                                 finder=self.finder,
+                                 finder=self.finder, lock_sync=c["lock_sync"],
                                  on_connected=lambda n, ip: self.events.put(("connected", (n, ip))))
             self.log("Zoekt %s..." % (c["host"] or c["server_name"] or "de computer met de muis"))
         engine = self.engine
@@ -660,7 +744,7 @@ def wake_running_instance():
 def main():
     if "--smoke-test" in sys.argv:  # used by the build scripts
         root = tk.Tk()
-        App(root, autostart_launch=False, with_tray=False)
+        App(root, autostart_launch=False, with_tray=False, first_run_prompt=False)
         root.update()
         tray = create_tray(resource_dir(), lambda: None, lambda: None, lambda: None)
         print("tray:", type(tray).__name__ if tray else "GEEN")

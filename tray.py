@@ -79,6 +79,25 @@ class MacTray:
         self.item.button().setAppearsDisabled_(not connected)
         self.item.button().setToolTip_("mouseshare: " + text)
 
+    def notify(self, title, text):
+        try:
+            import UserNotifications as UN
+            center = UN.UNUserNotificationCenter.currentNotificationCenter()
+            if not getattr(self, "_asked", False):
+                self._asked = True  # macOS asks the user once whether mouseshare may notify
+                center.requestAuthorizationWithOptions_completionHandler_(
+                    UN.UNAuthorizationOptionAlert | UN.UNAuthorizationOptionSound, lambda ok, err: None)
+            content = UN.UNMutableNotificationContent.alloc().init()
+            content.setTitle_(title)
+            content.setBody_(text)
+            import uuid
+            req = UN.UNNotificationRequest.requestWithIdentifier_content_trigger_(uuid.uuid4().hex, content, None)
+            center.addNotificationRequest_withCompletionHandler_(req, None)
+        except Exception:
+            import subprocess
+            script = 'display notification %s with title %s' % (_applescript_str(text), _applescript_str(title))
+            subprocess.Popen(["osascript", "-e", script])
+
     def set_dock_visible(self, visible):
         app = self.ak.NSApplication.sharedApplication()
         app.setActivationPolicy_(
@@ -125,11 +144,22 @@ class WinTray:
         self.icon.title = _short("mouseshare: " + text, 120)  # Windows limit is 127
         self.icon.update_menu()
 
+    def notify(self, title, text):
+        try:
+            self.icon.notify(text, title)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+
     def set_dock_visible(self, visible):
         pass  # the window shows in the taskbar by itself
 
     def stop(self):
         self.icon.stop()
+
+
+def _applescript_str(text):
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def _short(text, n):

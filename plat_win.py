@@ -9,7 +9,8 @@ import time
 import traceback
 from ctypes import wintypes as W
 
-from keymap import NAME_TO_WIN, WIN_TO_NAME, WIN_VK_KEYS, WIN_VK_TO_NAME
+from imagefmt import dib_to_png as _dib_to_png, png_to_dib as _png_to_dib
+from keymap import NAME_TO_WIN, WIN_TO_NAME, WIN_VK_EXTENDED, WIN_VK_KEYS, WIN_VK_TO_NAME
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -89,6 +90,12 @@ user32.SetCursor.restype = W.HANDLE
 user32.SetLayeredWindowAttributes.argtypes = [W.HWND, W.DWORD, ctypes.c_ubyte, W.DWORD]
 user32.SetWindowPos.argtypes = [W.HWND, W.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, W.UINT]
 user32.ShowWindowAsync.argtypes = [W.HWND, ctypes.c_int]
+user32.OpenInputDesktop.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+user32.OpenInputDesktop.restype = W.HANDLE
+user32.SwitchDesktop.argtypes = [W.HANDLE]
+user32.CloseDesktop.argtypes = [W.HANDLE]
+kernel32.SetThreadExecutionState.argtypes = [W.DWORD]
+kernel32.SetThreadExecutionState.restype = W.DWORD
 user32.DestroyWindow.argtypes = [W.HWND]
 
 user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, W.HINSTANCE, W.DWORD]
@@ -127,6 +134,8 @@ kernel32.GlobalLock.argtypes = [W.HGLOBAL]
 kernel32.GlobalLock.restype = ctypes.c_void_p
 kernel32.GlobalUnlock.argtypes = [W.HGLOBAL]
 kernel32.GlobalFree.argtypes = [W.HGLOBAL]
+kernel32.GlobalSize.argtypes = [W.HGLOBAL]
+kernel32.GlobalSize.restype = ctypes.c_size_t
 
 WH_KEYBOARD_LL, WH_MOUSE_LL = 13, 14
 WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x100, 0x101, 0x104, 0x105
@@ -149,6 +158,7 @@ BUTTON_FLAGS = {  # name: (down flag, up flag, mouseData)
 KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE = 0x1, 0x2, 0x8
 CF_UNICODETEXT = 13
 CF_HDROP = 15
+CF_DIB = 8
 GMEM_MOVEABLE, GMEM_ZEROINIT = 0x0002, 0x0040
 
 
@@ -220,6 +230,46 @@ class WinPlatform:
     def clipboard_seq(self):
         return int(user32.GetClipboardSequenceNumber())
 
+    def _read_format(self, fmt):
+        handle = user32.GetClipboardData(fmt)
+        if not handle:
+            return None
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return None
+        try:
+            return ctypes.string_at(ptr, kernel32.GlobalSize(handle))
+        finally:
+            kernel32.GlobalUnlock(handle)
+
+    def get_clipboard_image(self):
+        """PNG bytes of an image on the clipboard, or None."""
+        png_fmt = user32.RegisterClipboardFormatW("PNG")
+        has_png = user32.IsClipboardFormatAvailable(png_fmt)
+        if not has_png and not user32.IsClipboardFormatAvailable(CF_DIB):
+            return None
+        if not _open_clipboard():
+            return None
+        try:
+            if has_png:
+                return self._read_format(png_fmt)
+            dib = self._read_format(CF_DIB)
+        finally:
+            user32.CloseClipboard()
+        return _dib_to_png(dib) if dib else None
+
+    def set_clipboard_content(self, text, png):
+        """Text and/or image at once; the app you paste into picks what it wants."""
+        items = []
+        if text:
+            items.append((CF_UNICODETEXT, (text + "\0").encode("utf-16-le")))
+        if png:
+            items.append((user32.RegisterClipboardFormatW("PNG"), png))
+            dib = _png_to_dib(png)
+            if dib:
+                items.append((CF_DIB, dib))
+        self._set_clipboard_data(items)
+
     def get_clipboard_files(self):
         if not user32.IsClipboardFormatAvailable(CF_HDROP):
             return []
@@ -262,11 +312,31 @@ class WinPlatform:
     def injector(self):
         return WinInjector()
 
+    # ---- lock / wake ----
+    def is_locked(self):
+        # The lock screen runs on another desktop: then the input desktop can't be switched to.
+        desk = user32.OpenInputDesktop(0, False, 0x0100)  # DESKTOP_SWITCHDESKTOP
+        if not desk:
+            return True
+        try:
+            return not user32.SwitchDesktop(desk)
+        finally:
+            user32.CloseDesktop(desk)
+
+    def lock_screen(self):
+        user32.LockWorkStation()
+
+    def wake_display(self):
+        kernel32.SetThreadExecutionState(0x00000002)  # ES_DISPLAY_REQUIRED, once
+        inp = INPUT(type=0)
+        inp.mi = MOUSEINPUT(0, 0, 0, MOUSEEVENTF_MOVE, 0, 0)  # a zero move counts as activity
+        user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
     # ---- capture (server side) ----
     def ensure_permissions(self, capture):
         return []  # Windows needs no extra permission
 
-    def open_permission_settings(self):
+    def open_permission_settings(self, which=None):
         pass
 
     def start_capture(self, handler):
@@ -474,7 +544,7 @@ class WinInjector:
     def key(self, name, down):
         inp = INPUT(type=1)
         if name in WIN_VK_KEYS:
-            flags = KEYEVENTF_EXTENDEDKEY if name == "numlock" else 0
+            flags = KEYEVENTF_EXTENDEDKEY if name in WIN_VK_EXTENDED else 0
             inp.ki = KEYBDINPUT(WIN_VK_KEYS[name], 0, flags | (0 if down else KEYEVENTF_KEYUP), 0, 0)
         elif name in NAME_TO_WIN:
             scan, ext = NAME_TO_WIN[name]

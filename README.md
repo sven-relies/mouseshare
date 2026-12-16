@@ -38,13 +38,16 @@ Het icoon is gekleurd als de computers verbonden zijn.
 Wat het kan:
 - Muis, klikken, slepen, scrollen en toetsenbord met sneltoetsen. Cmd en Ctrl worden
   omgewisseld tussen Mac en Windows (Cmd+C op de Mac = Ctrl+C op Windows)
-- **Kopiëren en plakken tussen de computers**: tekst, bestanden én mappen (tot 500 MB).
+- **Kopiëren en plakken tussen de computers**: tekst, afbeeldingen, bestanden én mappen (tot 500 MB).
   Kopieer op de ene computer, ga met de muis naar de andere en plak.
 - De muis op je hoofdcomputer verdwijnt zolang je op de andere werkt
 - De computers vinden elkaar automatisch, ook als het IP-adres verandert
 - Alles is versleuteld met je wachtwoord
 - **Ctrl+Alt+Shift+L** springt direct naar het andere scherm en terug
 - **Updates**: mouseshare meldt zelf als er een nieuwe versie is en werkt zichzelf bij
+- Mediatoetsen (volume, afspelen/pauzeren, volgende) werken op de andere computer
+- Samen vergrendelen en wakker worden (uit te zetten)
+- Meldingen bij verbinden, verbinding kwijt en updates
   (of kies *Zoeken naar updates…* in het menu). Werk altijd beide computers bij.
 
 ## Installers bouwen
@@ -94,4 +97,6 @@ installers en maakt de release; de apps melden hem vanzelf.
 - `discovery.py`: elkaar automatisch vinden op het netwerk
 - `tray.py`: icoon in de menubalk / het systeemvak
 - `updater.py`: nieuwe versies zoeken, downloaden en installeren
+- `session.py`: samen vergrendelen en wakker worden
+- `imagefmt.py`: afbeeldingen omzetten tussen PNG en het Windows-formaat
 - Tests: `python selftest.py`

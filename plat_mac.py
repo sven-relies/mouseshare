@@ -1,6 +1,7 @@
 """macOS input capture and injection (Quartz event taps)."""
 
 import os
+import platform
 import subprocess
 import threading
 import time
@@ -8,7 +9,7 @@ import traceback
 
 import Quartz as Q
 
-from keymap import MAC_TO_NAME, NAME_TO_MAC
+from keymap import MAC_MEDIA, MAC_MEDIA_TO_NAME, MAC_TO_NAME, NAME_TO_MAC
 
 _SHIFT = Q.kCGEventFlagMaskShift
 _CTRL = Q.kCGEventFlagMaskControl
@@ -33,6 +34,7 @@ BUTTON_NUMBER = {"middle": 2, "x1": 3, "x2": 4}
 # Trackpad gesture event types (swipe, pinch, rotate...). Swallowed while
 # the cursor is on the other computer so a swipe doesn't switch Mac spaces.
 GESTURE_TYPES = (18, 19, 20, 29, 30, 31, 32)
+SYSTEM_DEFINED = 14  # NSEventTypeSystemDefined: media keys (subtype 8)
 
 
 def _allow_background_cursor_hiding():
@@ -107,6 +109,38 @@ class MacPlatform:
             pb.clearContents()
             pb.setString_forType_(text, self._ak.NSPasteboardTypeString)
 
+    def get_clipboard_image(self):
+        """PNG bytes of an image on the clipboard, or None."""
+        with self._pb_lock:
+            pb = self.__init_pasteboard()
+            ak = self._ak
+            data = pb.dataForType_(ak.NSPasteboardTypePNG)
+            if data is None:
+                tiff = pb.dataForType_(ak.NSPasteboardTypeTIFF)
+                if tiff is None:
+                    return None
+                rep = ak.NSBitmapImageRep.imageRepWithData_(tiff)
+                if rep is None:
+                    return None
+                data = rep.representationUsingType_properties_(ak.NSBitmapImageFileTypePNG, {})
+            return bytes(data) if data is not None else None
+
+    def set_clipboard_content(self, text, png):
+        """Text and/or image at once; the app you paste into picks what it wants."""
+        with self._pb_lock:
+            pb = self.__init_pasteboard()
+            ak = self._ak
+            pb.clearContents()
+            if text:
+                pb.setString_forType_(text, ak.NSPasteboardTypeString)
+            if png:
+                import Foundation
+                data = Foundation.NSData.dataWithBytes_length_(png, len(png))
+                pb.setData_forType_(data, ak.NSPasteboardTypePNG)
+                image = ak.NSImage.alloc().initWithData_(data)
+                if image is not None:  # many Mac apps only read TIFF
+                    pb.setData_forType_(image.TIFFRepresentation(), ak.NSPasteboardTypeTIFF)
+
     def get_clipboard_files(self):
         with self._pb_lock:
             pb = self.__init_pasteboard()
@@ -124,6 +158,23 @@ class MacPlatform:
     def injector(self):
         return MacInjector()
 
+    # ---- lock / wake ----
+    def is_locked(self):
+        info = Q.CGSessionCopyCurrentDictionary()
+        return bool(info and info.get("CGSSessionScreenIsLocked", False))
+
+    def lock_screen(self):
+        try:
+            import ctypes
+            login = ctypes.CDLL("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login")
+            login.SACLockScreenImmediate()
+        except (OSError, AttributeError):
+            subprocess.run(["pmset", "displaysleepnow"])  # locks if "require password" is on
+
+    def wake_display(self):
+        subprocess.Popen(["caffeinate", "-u", "-t", "2"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     # ---- capture (server side) ----
     def ensure_permissions(self, capture):
         """Asks macOS for the permissions we need; returns the names still missing."""
@@ -140,8 +191,16 @@ class MacPlatform:
                 missing.append("Invoermonitoring")
         return missing
 
-    def open_permission_settings(self):
-        subprocess.Popen(["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"])
+    PANES = {"Toegankelijkheid": "Privacy_Accessibility", "Invoermonitoring": "Privacy_ListenEvent"}
+
+    def open_permission_settings(self, which=None):
+        anchor = self.PANES.get(which, "Privacy_Accessibility")
+        major = int((platform.mac_ver()[0] or "0").split(".")[0])
+        if major >= 13:  # System Settings (Ventura and later)
+            url = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?" + anchor
+        else:
+            url = "x-apple.systempreferences:com.apple.preference.security?" + anchor
+        subprocess.Popen(["open", url])
 
     def start_capture(self, handler):
         self.handler = handler
@@ -154,7 +213,7 @@ class MacPlatform:
             raise RuntimeError(self._error)
 
     def _tap_thread(self, ready):
-        types = list(MOVE_TYPES) + list(BUTTON_TYPES) + list(GESTURE_TYPES) + [
+        types = list(MOVE_TYPES) + list(BUTTON_TYPES) + list(GESTURE_TYPES) + [SYSTEM_DEFINED,
             Q.kCGEventScrollWheel, Q.kCGEventKeyDown, Q.kCGEventKeyUp, Q.kCGEventFlagsChanged,
         ]
         mask = 0
@@ -244,6 +303,16 @@ class MacPlatform:
             return h.on_key(None, True)
         if etype in GESTURE_TYPES:
             return h.is_remote()
+        if etype == SYSTEM_DEFINED:
+            import AppKit
+            ns = AppKit.NSEvent.eventWithCGEvent_(event)
+            if ns is None or ns.subtype() != 8:
+                return False
+            data1 = ns.data1()
+            name = MAC_MEDIA_TO_NAME.get((data1 & 0xFFFF0000) >> 16)
+            if name is None:
+                return False  # e.g. brightness: stays on the Mac
+            return h.on_key(name, ((data1 & 0xFF00) >> 8) == 0xA)
         return False
 
     def freeze_cursor(self):
@@ -347,7 +416,17 @@ class MacInjector:
             )
             self._post(ev)
 
+    def _media(self, nx, down):
+        import AppKit
+        flags = 0xA00 if down else 0xB00
+        ev = AppKit.NSEvent.otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2_(
+            AppKit.NSEventTypeSystemDefined, (0, 0), flags, 0, 0, None, 8, (nx << 16) | flags, -1)
+        Q.CGEventPost(Q.kCGHIDEventTap, ev.CGEvent())
+
     def key(self, name, down):
+        if name in MAC_MEDIA:
+            self._media(MAC_MEDIA[name], down)
+            return
         code = NAME_TO_MAC.get(name)
         if code is None:
             return

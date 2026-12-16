@@ -27,6 +27,7 @@ RECV_TIMEOUT = 10.0      # seconds without anything received = connection lost
 CHUNK = 256 * 1024       # file chunk size
 FILE_LIMIT = 500 * 1024 * 1024  # max total size of copied files
 TEXT_LIMIT = 4 * 1024 * 1024
+IMAGE_LIMIT = 64 * 1024 * 1024  # PNG bytes
 
 
 class Link:
@@ -147,9 +148,22 @@ class ClipSync:
             link.add_bulk(self._file_stream(entries, nfiles, total))
             return None
         text = self.p.get_clipboard()
-        if text and len(text) <= TEXT_LIMIT:
+        if text and len(text) > TEXT_LIMIT:
+            text = None
+        image = self.p.get_clipboard_image()
+        if image and len(image) <= IMAGE_LIMIT:
+            link.add_bulk(self._image_stream(text, image))
+            return None
+        if text:
             return {"t": "clip", "text": text}
         return None
+
+    def _image_stream(self, text, png):
+        tid = uuid.uuid4().hex[:12]
+        yield {"t": "image", "id": tid, "size": len(png), "text": text or ""}
+        for i in range(0, len(png), CHUNK):
+            yield {"t": "chunk", "id": tid, "data": base64.b64encode(png[i:i + CHUNK]).decode("ascii")}
+        yield {"t": "image_end", "id": tid}
 
     def _file_stream(self, entries, nfiles, total):
         tid = uuid.uuid4().hex[:12]
@@ -181,13 +195,21 @@ class ClipSync:
             self._close_incoming()
             folder = os.path.join(self.recv_root, time.strftime("%Y%m%d-%H%M%S-") + msg["id"])
             os.makedirs(folder, exist_ok=True)
-            self._incoming = {"id": msg["id"], "dir": folder, "file": None,
+            self._incoming = {"id": msg["id"], "kind": "files", "dir": folder, "file": None,
                               "tops": [_safe_rel(x) for x in msg.get("tops", [])]}
             if msg.get("size", 0) > 20 * 1024 * 1024:
                 self.log("Bestanden ontvangen (%d MB)..." % (msg["size"] >> 20))
             return True
+        if t == "image":
+            self._close_incoming()
+            if msg.get("size", 0) > IMAGE_LIMIT:
+                self._incoming = None
+                return True
+            self._incoming = {"id": msg["id"], "kind": "image", "buf": bytearray(),
+                              "text": msg.get("text") or None, "file": None}
+            return True
         inc = self._incoming
-        if t in ("dir", "file", "chunk", "files_end") and (not inc or inc["id"] != msg.get("id")):
+        if t in ("dir", "file", "chunk", "files_end", "image_end") and (not inc or inc["id"] != msg.get("id")):
             return True  # leftovers of a transfer we abandoned
         if t == "dir":
             os.makedirs(os.path.join(inc["dir"], _safe_rel(msg["path"])), exist_ok=True)
@@ -198,7 +220,19 @@ class ClipSync:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             inc["file"] = open(path, "wb")
         elif t == "chunk":
-            inc["file"].write(base64.b64decode(msg["data"]))
+            data = base64.b64decode(msg["data"])
+            if inc["kind"] == "image":
+                if len(inc["buf"]) + len(data) > IMAGE_LIMIT:
+                    self._incoming = None
+                    return True
+                inc["buf"] += data
+            elif inc["file"]:
+                inc["file"].write(data)
+        elif t == "image_end":
+            self._incoming = None
+            self.p.set_clipboard_content(inc["text"], bytes(inc["buf"]))
+            self._mark_set()
+            self.log("Afbeelding gekopieerd: plak met %s." % ("Cmd+V" if self.p.name == "mac" else "Ctrl+V"))
         elif t == "files_end":
             self._close_incoming()
             paths = [os.path.join(inc["dir"], top) for top in inc["tops"]]
@@ -218,7 +252,7 @@ class ClipSync:
 
     def _close_incoming(self):
         inc = self._incoming
-        if inc and inc["file"]:
+        if inc and inc.get("file"):
             inc["file"].close()
             inc["file"] = None
 

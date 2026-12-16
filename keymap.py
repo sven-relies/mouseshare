@@ -70,9 +70,18 @@ MAC_TO_NAME = {m: n for n, m, _ in KEYS if m is not None}
 NAME_TO_WIN = {n: w for n, _, w in KEYS if w is not None}
 WIN_TO_NAME = {w: n for n, _, w in KEYS if w is not None}
 
-# Keys Windows handles better by virtual-key code than by scancode.
-WIN_VK_KEYS = {"numlock": 0x90, "pause": 0x13}
+# Keys Windows handles better by virtual-key code than by scancode (incl. media keys).
+WIN_VK_KEYS = {
+    "numlock": 0x90, "pause": 0x13,
+    "mute": 0xAD, "vol_down": 0xAE, "vol_up": 0xAF,
+    "next": 0xB0, "prev": 0xB1, "stop": 0xB2, "play": 0xB3,
+}
+WIN_VK_EXTENDED = {"numlock", "mute", "vol_down", "vol_up", "next", "prev", "stop", "play"}
 WIN_VK_TO_NAME = {v: k for k, v in WIN_VK_KEYS.items()}
+
+# Media keys on the Mac are "system defined" events with these NX_KEYTYPE codes.
+MAC_MEDIA = {"vol_up": 0, "vol_down": 1, "mute": 7, "play": 16, "next": 17, "prev": 18}
+MAC_MEDIA_TO_NAME = {v: k for k, v in MAC_MEDIA.items()}
 
 MODIFIERS = {"lshift", "rshift", "lctrl", "rctrl", "lalt", "ralt", "lcmd", "rcmd"}
 

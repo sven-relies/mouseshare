@@ -23,6 +23,7 @@ import link as linkmod
 from discovery import Beacon, Finder
 from keymap import CMD_CTRL_SWAP
 from link import ClipSync, Link
+from session import SessionSync
 from net import DEFAULT_PORT, AuthError, Channel, client_handshake, derive_key, server_handshake
 
 OS_NAMES = {"mac": "Mac", "windows": "Windows"}
@@ -64,7 +65,7 @@ def local_ip():
 
 class Server:
     def __init__(self, plat, edge, key, port, swap=True, invert_scroll=False, log=print,
-                 recv_dir=None, discoverable=True):
+                 recv_dir=None, discoverable=True, lock_sync=True):
         self.p = plat
         self.log = log
         self._stop = threading.Event()
@@ -77,6 +78,8 @@ class Server:
         self.lock = threading.RLock()
         self.sb = plat.screen_bounds()
         self.clip = ClipSync(plat, recv_dir or default_recv_dir(), log)
+        self.lock_sync = lock_sync
+        self.session = None
 
         self.chan = None
         self.link = None
@@ -109,6 +112,7 @@ class Server:
             srv.close()
             raise
         beacon = Beacon(self.port, self.p.name) if self.discoverable else None
+        self.session = SessionSync(self.p, self.log, self.lock_sync, on_local_change=self._on_local_lock)
         try:
             self.log("Actief op %s. Wacht op de andere computer..." % local_ip())
             while not self._stop.is_set():
@@ -121,6 +125,7 @@ class Server:
         finally:
             if beacon:
                 beacon.stop()
+            self.session.stop()
             srv.close()
             with self.lock:
                 if self.chan:
@@ -153,14 +158,18 @@ class Server:
                 self._drop_locked()
             self.chan, self.cb = chan, bounds
             self.link = Link(chan)
+            self.session.attach(self.link)
             swap = self.swap and info.get("os") != self.p.name
             self.keymap = CMD_CTRL_SWAP if swap else {}
+            self.peer_name = info.get("name") or addr[0]
         self.log("Verbonden met %s (%s)%s." % (
             info.get("name") or addr[0], OS_NAMES.get(info.get("os"), "?"),
             ", Cmd en Ctrl omgewisseld" if swap else ""))
         try:
             while True:
-                self.clip.handle(chan.recv())  # heartbeats and unknown messages are ignored
+                msg = chan.recv()
+                if not self.session.handle(msg):
+                    self.clip.handle(msg)  # heartbeats and unknown messages are ignored
         except Exception as e:
             if not self._stop.is_set() and self.chan is chan:
                 print("verbinding verbroken: %r" % e)
@@ -175,9 +184,19 @@ class Server:
     def _drop_locked(self):
         if self.remote:
             self._leave_locked(*self._server_center(), notify=False)
+        if self.session:
+            self.session.detach(self.link)
         self.link.close()
         self.chan.close()
         self.chan = self.link = None
+
+    def _on_local_lock(self, locked):
+        # Locked while working on the other computer: give the mouse back, so
+        # you can log in here.
+        if locked:
+            with self.lock:
+                if self.remote:
+                    self._leave_locked(*self._server_center())
 
     def _send(self, msg):
         if self.link:
@@ -316,7 +335,7 @@ class Client:
     """host="" means: find the server on the network (prefer server_name)."""
 
     def __init__(self, plat, host, port, key, log=print, server_name=None, recv_dir=None,
-                 on_connected=None, finder=None):
+                 on_connected=None, finder=None, lock_sync=True):
         self.p = plat
         self.host = (host or "").strip()
         self.port = port
@@ -325,6 +344,8 @@ class Client:
         self.on_connected = on_connected
         self.finder = finder
         self.clip = ClipSync(plat, recv_dir or default_recv_dir(), log)
+        self.lock_sync = lock_sync
+        self.session = None
         self._log = log
         self._last_log = None
         self._stop = threading.Event()
@@ -364,9 +385,11 @@ class Client:
         own_finder = self.finder is None and not self.host
         if own_finder:
             self.finder = Finder()
+        self.session = SessionSync(self.p, self.log, self.lock_sync)
         try:
             self._loop()
         finally:
+            self.session.stop()
             if own_finder:
                 self.finder.stop()
 
@@ -390,11 +413,13 @@ class Client:
                                                          "bounds": self.p.screen_bounds()})
                 sock.settimeout(linkmod.RECV_TIMEOUT)
                 link = Link(chan)
+                self.session.attach(link)
                 self.connected = True
                 self.log("Verbonden met %s (%s). Beweeg de muis over de rand van dat scherm."
                          % (name, OS_NAMES.get(info.get("os"), "?")))
                 if self.on_connected:
                     self.on_connected(name, ip)
+                self.peer_name = name
                 while True:
                     msg = chan.recv()
                     t = msg.get("t")
@@ -415,7 +440,7 @@ class Client:
                         link.send(self.clip.push)
                     elif t == "ping":  # version 1.0 servers
                         link.send({"t": "pong"})
-                    else:
+                    elif not self.session.handle(msg):
                         self.clip.handle(msg)
             except AuthError as e:
                 if not self._stop.is_set():
@@ -431,6 +456,7 @@ class Client:
                 self.clip.abort()
                 self._chan = None
                 if link:
+                    self.session.detach(link)
                     link.close()
                 if chan:
                     chan.close()

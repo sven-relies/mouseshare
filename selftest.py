@@ -11,6 +11,7 @@ import unittest
 import discovery
 import keymap
 import link as linkmod
+import session as sessionmod
 import mouseshare
 from mouseshare import Client, Server
 from net import AuthError, Channel, client_handshake, derive_key, server_handshake
@@ -47,7 +48,11 @@ class FakePlat:
         self.seq = 0
         self.text = None
         self.files = []
+        self.image = None
         self.inj = FakeInjector()
+        self.locked = False
+        self.lock_calls = 0
+        self.wake_calls = 0
 
     def screen_bounds(self):
         return self.bounds
@@ -72,11 +77,18 @@ class FakePlat:
         return self.text
 
     def set_clipboard(self, text):
-        self.text, self.files = text, []
+        self.text, self.files, self.image = text, [], None
         self.seq += 1
 
     def get_clipboard_files(self):
         return self.files
+
+    def get_clipboard_image(self):
+        return self.image
+
+    def set_clipboard_content(self, text, png):
+        self.text, self.image, self.files = text, png, []
+        self.seq += 1
 
     def set_clipboard_files(self, paths):
         self.files, self.text = list(paths), None
@@ -84,6 +96,16 @@ class FakePlat:
 
     def injector(self):
         return self.inj
+
+    def is_locked(self):
+        return self.locked
+
+    def lock_screen(self):
+        self.lock_calls += 1
+        self.locked = True
+
+    def wake_display(self):
+        self.wake_calls += 1
 
 
 def sent(srv):
@@ -219,8 +241,9 @@ class Live(unittest.TestCase):
     PORT = 24990
 
     def setUp(self):
-        self.saved = (linkmod.RECV_TIMEOUT, linkmod.HEARTBEAT)
+        self.saved = (linkmod.RECV_TIMEOUT, linkmod.HEARTBEAT, sessionmod.POLL)
         linkmod.RECV_TIMEOUT, linkmod.HEARTBEAT = 1.0, 0.2  # 10x faster than real
+        sessionmod.POLL = 0.05
         Live.PORT += 1
         self.key = mouseshare.derive_key("testtest")
         self.sp = FakePlat("mac", (0, 0, 1440, 900))
@@ -238,7 +261,7 @@ class Live(unittest.TestCase):
         self.cli.stop()
         self.srv.stop()
         time.sleep(0.6)
-        linkmod.RECV_TIMEOUT, linkmod.HEARTBEAT = self.saved
+        linkmod.RECV_TIMEOUT, linkmod.HEARTBEAT, sessionmod.POLL = self.saved
 
     def wait(self, cond, timeout=5):
         end = time.time() + timeout
@@ -307,6 +330,26 @@ class Live(unittest.TestCase):
         time.sleep(0.5)
         self.assertEqual(self.sp.files[0], os.path.join(src, "één.txt"))
 
+    def test_image_with_text(self):
+        png = b"\x89PNG" + os.urandom(2 * linkmod.CHUNK + 7)  # content is opaque to the transfer
+        self.cp.set_clipboard_content("cel A1", png)  # e.g. copied from Excel on the client
+        self.srv.on_move(1439, 450, 5, 0)
+        time.sleep(0.3)
+        self.srv.on_move(0, 0, -100, 0)  # back to the server: the client sends its clipboard
+        self.wait(lambda: self.sp.image == png)
+        self.assertEqual(self.sp.text, "cel A1")
+
+    def test_lock_and_wake_together(self):
+        self.srv.on_move(1439, 450, 5, 0)  # working on the client
+        self.sp.locked = True              # lock the server (Win+L)
+        self.wait(lambda: self.cp.lock_calls == 1)
+        self.assertFalse(self.srv.remote)  # mouse given back to the server's login screen
+        time.sleep(0.4)
+        self.assertEqual(self.sp.lock_calls, 0)  # the client's lock is not echoed back
+        self.sp.locked = False             # unlock the server
+        self.wait(lambda: self.cp.wake_calls == 1)
+        self.assertTrue(self.cp.locked)    # the other side still needs its own password
+
     def test_rejects_path_escape(self):
         with self.assertRaises(ValueError):
             linkmod._safe_rel("../../etc/passwd")
@@ -352,6 +395,19 @@ class WindowsClipboard(unittest.TestCase):
         p.set_clipboard_files([a, b])
         self.assertEqual(p.get_clipboard_files(), [a, b])
 
+    def test_image(self):
+        import io
+        from PIL import Image
+        src = Image.new("RGB", (30, 20), (10, 200, 30))
+        src.putpixel((4, 6), (250, 1, 2))
+        b = io.BytesIO()
+        src.save(b, "PNG")
+        p = __import__("plat_win").WinPlatform()
+        p.set_clipboard_content("met tekst", b.getvalue())
+        self.assertEqual(p.get_clipboard(), "met tekst")
+        got = Image.open(io.BytesIO(p.get_clipboard_image())).convert("RGB")
+        self.assertEqual(got.getpixel((4, 6)), (250, 1, 2))
+
     def test_screen_and_hooks(self):
         from plat_win import WinPlatform
         p = WinPlatform()
@@ -370,6 +426,40 @@ class WindowsClipboard(unittest.TestCase):
             self.assertIsNone(p.frozen)
         finally:
             p.stop_capture()
+
+
+class ImageFormats(unittest.TestCase):
+    def setUp(self):
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            self.skipTest("Pillow not installed")
+
+    def test_screenshot_style_dib(self):
+        # Win+Shift+S puts a 32-bit BI_BITFIELDS DIB on the clipboard.
+        import io
+        import struct
+        from PIL import Image
+        import imagefmt
+        w, h = 4, 3
+        header = struct.pack("<IiiHHIIiiII", 40, w, h, 1, 32, 3, w * h * 4, 0, 0, 0, 0)
+        masks = struct.pack("<III", 0x00FF0000, 0x0000FF00, 0x000000FF)
+        rows = b"".join(bytes([x * 10, y * 50, 200, 0]) * 1 for y in range(h) for x in range(w))  # BGRA, bottom-up
+        png = imagefmt.dib_to_png(header + masks + rows)
+        img = Image.open(io.BytesIO(png)).convert("RGB")
+        self.assertEqual(img.size, (w, h))
+        self.assertEqual(img.getpixel((1, h - 1)), (200, 0, 10))  # first stored row is the bottom one
+
+    def test_png_dib_roundtrip(self):
+        import io
+        from PIL import Image
+        import imagefmt
+        src = Image.new("RGBA", (9, 5), (10, 200, 30, 255))
+        src.putpixel((2, 3), (250, 1, 2, 255))
+        b = io.BytesIO()
+        src.save(b, "PNG")
+        back = Image.open(io.BytesIO(imagefmt.dib_to_png(imagefmt.png_to_dib(b.getvalue())))).convert("RGB")
+        self.assertEqual(back.getpixel((2, 3)), (250, 1, 2))
 
 
 class Updater(unittest.TestCase):
