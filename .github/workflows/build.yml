@@ -66,7 +66,7 @@ jobs:
           cat > notes.md <<NOTES
           ## Installeren
 
-          **Mac** (Apple Silicon, M1 of nieuwer): download \`mouseshare-${TAG#v}-mac.dmg\`, open hem en sleep mouseshare naar Programma's. De eerste keer: rechtsklik op de app → *Open*. Geef daarna toegang bij *Systeeminstellingen → Privacy en beveiliging → Toegankelijkheid* (en *Invoermonitoring* als de muis aan de Mac zit) en open mouseshare opnieuw.
+          **Mac** (Apple Silicon, M1 of nieuwer): download \`mouseshare-${TAG#v}-mac.dmg\`, open hem en sleep mouseshare naar Programma's. Zegt macOS dat mouseshare *niet geopend* kan worden? Klik *Gereed*, ga naar *Systeeminstellingen → Privacy en beveiliging*, scrol naar beneden en klik bij mouseshare op *Toch openen*. Geef daarna toegang bij *Systeeminstellingen → Privacy en beveiliging → Toegankelijkheid* (en *Invoermonitoring* als de muis aan de Mac zit) en open mouseshare opnieuw.
 
           **Windows**: download \`mouseshare-${TAG#v}-windows-setup.exe\` en start hem. Waarschuwt SmartScreen? Klik *Meer informatie* → *Toch uitvoeren*.
 

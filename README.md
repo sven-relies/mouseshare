@@ -15,8 +15,10 @@ het opnieuw.
 De installer zet mouseshare in het Startmenu en regelt de Windows Firewall.
 
 > Omdat de apps niet bij Apple/Microsoft geregistreerd zijn, waarschuwt je computer
-> misschien de eerste keer. Mac: rechtsklik op de app > *Open*. Windows (SmartScreen):
-> *Meer informatie* > *Toch uitvoeren*.
+> de eerste keer.
+> - **Mac** ("mouseshare.app niet geopend"): klik *Gereed*, ga naar *Systeeminstellingen >
+>   Privacy en beveiliging*, scrol naar beneden en klik bij mouseshare op *Toch openen*.
+> - **Windows** (SmartScreen): *Meer informatie* > *Toch uitvoeren*.
 
 ## Gebruiken
 
