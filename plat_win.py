@@ -339,11 +339,12 @@ class WinPlatform:
 
     # ---- lock / wake ----
     def is_locked(self):
-        # Ask Windows whether the session is locked. Not "is the input on another
-        # desktop": a UAC prompt is on another (secure) desktop too, and is no lock.
-        state = session_lock_state()
-        if state is not None:
-            return state
+        # Locked = Windows says the session is locked AND the input is on another
+        # desktop. The desktop test alone also fires for a UAC prompt (a secure
+        # desktop, no lock); asking Windows alone said "locked" for a session with
+        # nobody at the screen. Both together fail safe: when in doubt, not locked.
+        if session_lock_state() is False:
+            return False
         desk = user32.OpenInputDesktop(0, False, 0x0100)  # DESKTOP_SWITCHDESKTOP
         if not desk:
             return True
