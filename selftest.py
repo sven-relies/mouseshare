@@ -1,6 +1,7 @@
 """Tests that need no keyboard/mouse permissions: run with `python3 selftest.py`."""
 
 import os
+import shutil
 import socket
 import sys
 import tempfile
@@ -239,6 +240,53 @@ class Switching(unittest.TestCase):
             for _ in range(3):
                 s.on_move(x, y, back[0], back[1])
             self.assertFalse(s.remote, edge)
+
+
+class Geometry(unittest.TestCase):
+    """Computers with more monitors, also ones that don't line up."""
+    # big monitor, with a smaller one to its right placed lower
+    TWO = [[0, 0, 1920, 1080], [1920, 300, 3200, 1100]]
+
+    def test_outer_edges(self):
+        import geometry as geo
+        self.assertFalse(geo.at_outer_edge(self.TWO, 1919, 500, "right"))  # monitor 2 continues there
+        self.assertTrue(geo.at_outer_edge(self.TWO, 1919, 100, "right"))   # above monitor 2: outer edge
+        self.assertTrue(geo.at_outer_edge(self.TWO, 3199, 500, "right"))
+        self.assertTrue(geo.at_outer_edge(self.TWO, 2500, 300, "top"))
+        self.assertTrue(geo.at_outer_edge(self.TWO, 2500, 1099, "bottom"))
+
+    def test_points_and_clamp(self):
+        import geometry as geo
+        self.assertEqual(geo.outer_point(self.TWO, "right", 500), (3199, 500))
+        self.assertEqual(geo.outer_point(self.TWO, "right", 100), (1919, 100))
+        self.assertEqual(geo.outer_point(self.TWO, "left", 1090), (1920, 1090))  # only monitor 2 is that low
+        self.assertEqual(geo.clamp(self.TWO, 2500, 100), (2500, 300))  # the empty corner is no screen
+        self.assertTrue(geo.beyond(self.TWO, 3200, 500, "right"))
+        self.assertTrue(geo.beyond(self.TWO, 2500, 100, "top"))  # nothing above monitor 2: off the top
+        self.assertFalse(geo.beyond(self.TWO, 1000, 500, "right"))
+
+    def test_server_with_two_monitors(self):
+        p = FakePlat("windows", (0, 0, 3200, 1100))
+        p.screens = lambda: self.TWO
+        s = Server(p, "right", b"k" * 32, 0, recv_dir=tempfile.mkdtemp())
+        add_peer(s, "mac", "right", bounds=(0, 0, 1440, 900))
+        self.assertFalse(s.on_move(1919, 500, 5, 0))  # between the two monitors: stay here
+        self.assertTrue(s.on_move(3199, 550, 5, 0))   # right edge of the second monitor
+        enter = sent(s, "mac")[0]
+        self.assertEqual((enter["x"], enter["y"]), (0, 450))
+        s.on_move(0, 0, -5, 0)
+        self.assertEqual(s.p.cursor, (3197, 550))  # back on the second monitor
+
+    def test_client_with_two_monitors(self):
+        s = Server(FakePlat("windows", (0, 0, 1440, 900)), "right", b"k" * 32, 0,
+                   recv_dir=tempfile.mkdtemp())
+        peer = add_peer(s, "pc", "right", bounds=(0, 0, 3200, 1100))
+        peer.screens = self.TWO
+        s.on_move(1439, 450, 5, 0)
+        s.on_move(0, 0, 2500, 0)       # across both monitors of the other computer
+        self.assertEqual(sent(s, "pc")[-1]["x"], 2500)
+        s.on_move(0, 0, 0, -1000)      # up into the empty corner: stays on the monitor
+        self.assertEqual(sent(s, "pc")[-1], {"t": "m", "x": 2500, "y": 300})
 
 
 class MoreComputers(unittest.TestCase):
@@ -526,6 +574,172 @@ class LockSync(unittest.TestCase):
         p.locked = True       # and a lock of your own is sent again
         time.sleep(0.2)
         self.assertIn({"t": "lock"}, link.msgs)
+
+
+class Translations(unittest.TestCase):
+    def test_every_text_has_english(self):
+        import ast
+        import glob
+        import i18n
+        here = os.path.dirname(os.path.abspath(__file__))
+        missing = []
+        for f in sorted(glob.glob(os.path.join(here, "*.py"))):
+            with open(f, encoding="utf-8") as fh:
+                tree = ast.parse(fh.read())
+            for n in ast.walk(tree):
+                if (isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "T" and n.args
+                        and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str)
+                        and n.args[0].value not in i18n.EN):
+                    missing.append("%s: %r" % (os.path.basename(f), n.args[0].value[:60]))
+        self.assertEqual(missing, [])
+
+    def test_placeholders_match(self):
+        import re
+        import i18n
+        for nl, en in i18n.EN.items():
+            self.assertEqual(re.findall(r"%[sd%]", nl), re.findall(r"%[sd%]", en), nl)
+
+    def test_switch(self):
+        import i18n
+        try:
+            i18n.set_language("en")
+            self.assertEqual(i18n.T("Gestopt"), "Stopped")
+            i18n.set_language("nl")
+            self.assertEqual(i18n.T("Gestopt"), "Gestopt")
+        finally:
+            i18n.set_language("nl")
+
+
+class Platforms(unittest.TestCase):
+    def test_cmd_ctrl_swap_only_with_a_mac(self):
+        self.assertTrue(mouseshare.needs_swap("mac", "windows"))
+        self.assertTrue(mouseshare.needs_swap("linux", "mac"))
+        self.assertFalse(mouseshare.needs_swap("windows", "linux"))
+        self.assertFalse(mouseshare.needs_swap("mac", "mac"))
+
+    def test_linux_keycodes(self):
+        self.assertEqual(keymap.NAME_TO_EVDEV["a"], 30)   # KEY_A
+        self.assertEqual(keymap.NAME_TO_EVDEV["lcmd"], 125)  # KEY_LEFTMETA
+        self.assertEqual(keymap.NAME_TO_EVDEV["right"], 106)
+        self.assertEqual(len(keymap.EVDEV_TO_NAME), len(keymap.NAME_TO_EVDEV))  # no two keys share a code
+
+    def test_admin_task_xml(self):
+        import xml.etree.ElementTree as ET
+        import elevate
+        xml = elevate.task_xml(r"C:\Program Files\mouseshare & co\mouseshare.exe", r"PC\sven")
+        ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+        root = ET.fromstring(xml.split("\n", 1)[1])  # skip the encoding line
+        self.assertEqual(root.find(".//t:RunLevel", ns).text, "HighestAvailable")
+        self.assertEqual(root.find(".//t:Command", ns).text, r"C:\Program Files\mouseshare & co\mouseshare.exe")
+        self.assertEqual(root.find(".//t:Priority", ns).text, "4")  # normal priority: no input lag
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_admin_task_create_and_remove(self):
+        import elevate
+        if not elevate.is_admin():
+            self.skipTest("needs administrator rights")
+        name = "mouseshare-selftest"
+        ok, msg = elevate.install_task(sys.executable, name=name)
+        self.assertTrue(ok, msg)
+        try:
+            self.assertTrue(elevate.task_exists(name))
+        finally:
+            self.assertTrue(elevate.remove_task(name))
+        self.assertFalse(elevate.task_exists(name))
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and os.environ.get("DISPLAY"), "Linux with X11 only")
+class LinuxX11(unittest.TestCase):
+    def setUp(self):
+        from plat_linux import LinuxPlatform
+        from Xlib import display
+        self.p = LinuxPlatform()
+        self.d = display.Display()
+        self.addCleanup(self.d.close)
+
+    def pointer(self):
+        p = self.d.screen().root.query_pointer()
+        return p.root_x, p.root_y
+
+    def test_screens(self):
+        rects = self.p.screens()
+        self.assertTrue(rects and rects[0][2] > rects[0][0])
+
+    def test_injector_moves_and_clicks(self):
+        inj = self.p.injector()
+        inj.move(123, 77)
+        self.assertEqual(self.pointer(), (123, 77))
+        inj.button("left", True)
+        inj.button("left", False)
+        inj.key("lshift", True)
+        inj.release_all()
+        self.assertEqual(inj.keys, set())
+
+    @unittest.skipUnless(shutil.which("xclip"), "needs xclip")
+    def test_clipboard_text_image_files(self):
+        self.p.set_clipboard("hallo vanaf linux ✓")
+        time.sleep(0.3)
+        self.assertEqual(self.p.get_clipboard(), "hallo vanaf linux ✓")
+        seq = self.p.clipboard_seq()
+        png = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 4  # xclip passes the bytes on as they are
+        self.p.set_clipboard_content("plaatje", png)
+        time.sleep(0.3)
+        self.assertEqual(self.p.get_clipboard_image(), png)
+        self.assertNotEqual(self.p.clipboard_seq(), seq)
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "een bestand.txt")
+        open(path, "w").write("x")
+        self.p.set_clipboard_files([path])
+        time.sleep(0.3)
+        self.assertEqual(self.p.get_clipboard_files(), [path])
+
+    def test_capture_edge_and_grab(self):
+        from Xlib.ext import xtest
+        events = []
+
+        class Handler:
+            remote = False
+
+            def on_move(h, x, y, dx, dy):
+                events.append(("move", x, y, dx, dy))
+                if not h.remote and x >= self.w - 1:
+                    h.remote = True
+                    self.p.freeze_cursor()  # what the server does when it switches
+                return h.remote
+
+            def on_button(h, b, d):
+                events.append(("button", b, d))
+
+            def on_scroll(h, dx, dy):
+                events.append(("scroll", dx, dy))
+
+            def on_key(h, n, d):
+                events.append(("key", n, d))
+
+            def is_remote(h):
+                return h.remote
+
+        self.w = self.p.screen_bounds()[2]
+        self.p.start_capture(Handler())
+        self.addCleanup(self.p.stop_capture)
+        root = self.d.screen().root
+        root.warp_pointer(self.w - 1, 100)  # to the right edge: switches
+        self.d.sync()
+        deadline = time.time() + 3
+        while self.p.frozen is None and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertIsNotNone(self.p.frozen)
+        cx, cy = self.p.frozen
+        del events[:]
+        xtest.fake_input(self.d, 6, x=cx + 15, y=cy)  # 6 = MotionNotify: 15 px to the right
+        self.d.sync()
+        deadline = time.time() + 3
+        while not any(e[0] == "move" and e[3] == 15 for e in events) and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertIn(15, [e[3] for e in events if e[0] == "move"])
+        self.p.unfreeze_cursor(200, 200)
+        time.sleep(0.2)
+        self.assertEqual(self.pointer(), (200, 200))
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows only")

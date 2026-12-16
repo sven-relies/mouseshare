@@ -20,14 +20,16 @@ import tempfile
 import threading
 import time
 
+import geometry as geo
 import link as linkmod
 from discovery import Beacon, Finder
 from keymap import CMD_CTRL_SWAP
 from link import ClipSync, Link
 from session import SessionSync
 from net import DEFAULT_PORT, AuthError, Channel, client_handshake, derive_key, server_handshake
+from i18n import T
 
-OS_NAMES = {"mac": "Mac", "windows": "Windows"}
+OS_NAMES = {"mac": "Mac", "windows": "Windows", "linux": "Linux"}
 HOTKEY_GROUPS = ({"lctrl", "rctrl"}, {"lalt", "ralt"}, {"lshift", "rshift"})
 # A lock reported by another computer is shared only if you pressed a shortcut
 # on it this recently (Win+L, Ctrl+Cmd+Q: a key with Win/Cmd/Ctrl/Alt held).
@@ -46,15 +48,37 @@ def load_platform():
     if sys.platform == "win32":
         from plat_win import WinPlatform
         return WinPlatform()
-    sys.exit("mouseshare werkt alleen op macOS en Windows.")
+    if sys.platform.startswith("linux"):
+        from plat_linux import LinuxPlatform
+        return LinuxPlatform()
+    sys.exit("mouseshare werkt alleen op macOS, Windows en Linux.")
+
+
+def needs_swap(os_a, os_b):
+    """Cmd <-> Ctrl only between a Mac and a non-Mac (Windows and Linux both use Ctrl)."""
+    return (os_a == "mac") != (os_b == "mac")
+
+
+def screens_of(plat):
+    """One rectangle per monitor (platforms without screens(): the whole desktop)."""
+    try:
+        screens = _valid_screens(plat.screens())
+    except (AttributeError, OSError, ValueError, TypeError):
+        screens = None
+    return screens or [list(plat.screen_bounds())]
+
+
+def _valid_screens(screens):
+    if not isinstance(screens, list) or not 0 < len(screens) <= 16:
+        return None
+    out = [[int(v) for v in r] for r in screens]
+    if any(len(r) != 4 or r[2] <= r[0] or r[3] <= r[1] for r in out):
+        return None
+    return out
 
 
 def default_recv_dir():
     return os.path.join(tempfile.gettempdir(), "mouseshare-ontvangen")
-
-
-def _map(v, a0, a1, b0, b1):
-    return b0 + (v - a0) * (b1 - b0) / max(1.0, a1 - a0)
 
 
 def local_ip():
@@ -75,9 +99,11 @@ def local_ip():
 class Peer:
     """One connected computer that this server controls."""
 
-    def __init__(self, name, ip, os_name, chan, link, bounds, keymap, edge, clip):
+    def __init__(self, name, ip, os_name, chan, link, bounds, keymap, edge, clip, screens=None):
         self.name, self.ip, self.os = name, ip, os_name
-        self.chan, self.link, self.cb = chan, link, bounds
+        self.chan, self.link = chan, link
+        self.screens = screens or [bounds]  # one rectangle per monitor
+        self.cb = geo.bbox(self.screens)
         self.keymap = keymap
         self.edge = edge
         self.clip = clip  # per computer: each gets the clipboard when you go there
@@ -111,7 +137,8 @@ class Server:
         self.discoverable = discoverable
         self.recv_dir = recv_dir or default_recv_dir()
         self.lock = threading.RLock()
-        self.sb = plat.screen_bounds()
+        self.screens = screens_of(plat)
+        self.sb = geo.bbox(self.screens)
         self.lock_sync = lock_sync
         self.session = None
 
@@ -133,7 +160,7 @@ class Server:
             srv.bind(("0.0.0.0", self.port))
         except OSError:
             srv.close()
-            raise RuntimeError("Poort %d is al in gebruik (draait mouseshare al?)." % self.port)
+            raise RuntimeError(T("Poort %d is al in gebruik (draait mouseshare al?).") % self.port)
         srv.listen(8)
         srv.settimeout(0.5)  # lets stop() and Ctrl+C through
         try:
@@ -145,7 +172,7 @@ class Server:
         self.session = SessionSync(self.p, self.log, self.lock_sync, on_local_change=self._on_local_lock,
                                    share_lock=lambda: self.active is None)
         try:
-            self.log("Actief op %s. Wacht op de andere computers..." % local_ip())
+            self.log(T("Actief op %s. Wacht op de andere computers...") % local_ip())
             while not self._stop.is_set():
                 try:
                     conn, addr = srv.accept()
@@ -212,13 +239,14 @@ class Server:
         try:
             info = server_handshake(chan, self.key, {"os": self.p.name})
             bounds = [int(v) for v in info["bounds"]]
+            screens = _valid_screens(info.get("screens"))
         except Exception as e:
-            self.log("Verbinding van %s geweigerd: %s" % (addr[0], e))
+            self.log(T("Verbinding van %s geweigerd: %s") % (addr[0], T(str(e))))
             chan.close()
             return
         conn.settimeout(linkmod.RECV_TIMEOUT)
         name = info.get("name") or addr[0]
-        swap = self.swap and info.get("os") != self.p.name
+        swap = self.swap and needs_swap(self.p.name, info.get("os"))
         with self.lock:
             if self._stop.is_set():
                 chan.close()
@@ -228,33 +256,33 @@ class Server:
                 self._drop_locked(old)
             edge = self._free_edge(self.layout.get(name, self.edge))
             if edge is None:
-                self.log("%s geweigerd: er zijn al vier computers verbonden." % name)
+                self.log(T("%s geweigerd: er zijn al vier computers verbonden.") % name)
                 chan.close()
                 return
             peer = Peer(name, addr[0], info.get("os"), chan, Link(chan), bounds,
                         CMD_CTRL_SWAP if swap else {}, edge,
-                        ClipSync(self.p, self.recv_dir, self.log))
+                        ClipSync(self.p, self.recv_dir, self.log), screens)
             self.peers[peer.key] = peer
             self.session.attach(peer.link)
             changed = self.layout.get(name) != edge
             self.layout[name] = edge
         if changed and self.on_layout:
             self.on_layout(dict(self.layout))
-        self.log("Verbonden met %s (%s, %s)%s." % (
-            name, OS_NAMES.get(info.get("os"), "?"), EDGE_NAMES[edge],
-            ", Cmd en Ctrl omgewisseld" if swap else ""))
+        self.log(T("Verbonden met %s (%s, %s)%s.") % (
+            name, OS_NAMES.get(info.get("os"), "?"), T(EDGE_NAMES[edge]),
+            T(", Cmd en Ctrl omgewisseld") if swap else ""))
         try:
             while True:
                 msg = chan.recv()
                 if msg.get("t") == "lock" and not self.lock_was_deliberate(peer):
-                    self.log("%s is vergrendeld (niet doorgegeven: je typte er niet op)." % name)
+                    self.log(T("%s is vergrendeld (niet doorgegeven: je typte er niet op).") % name)
                     continue
                 if not self.session.handle(msg, source=peer.link):
                     peer.clip.handle(msg)  # heartbeats and unknown messages are ignored
         except Exception as e:
             if not self._stop.is_set() and self.peers.get(peer.key) is peer:
                 print("verbinding verbroken: %r" % e)
-                self.log("Verbinding met %s verbroken. Wacht tot die terug is..." % name)
+                self.log(T("Verbinding met %s verbroken. Wacht tot die terug is...") % name)
         finally:
             peer.clip.abort()
             with self.lock:
@@ -290,37 +318,24 @@ class Server:
     # ---- geometry ----
     def _server_center(self):
         x0, y0, x1, y1 = self.sb
-        return (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        return geo.clamp(self.screens, (x0 + x1) / 2.0, (y0 + y1) / 2.0)
 
     def _at_edge(self, x, y, e):
-        x0, y0, x1, y1 = self.sb
-        return ((e == "right" and x >= x1 - 1) or (e == "left" and x <= x0)
-                or (e == "bottom" and y >= y1 - 1) or (e == "top" and y <= y0))
+        return geo.at_outer_edge(self.screens, x, y, e)
 
     def _entry_point(self, peer, x, y):
-        sx0, sy0, sx1, sy1 = self.sb
-        cx0, cy0, cx1, cy1 = peer.cb
         e = peer.edge
-        if e in ("left", "right"):
-            cy = _map(y, sy0, sy1, cy0, cy1)
-            return (cx0 if e == "right" else cx1 - 1), cy
-        cx = _map(x, sx0, sx1, cx0, cx1)
-        return cx, (cy0 if e == "bottom" else cy1 - 1)
+        t = geo.map_along(e, geo.along(e, x, y), self.sb, peer.cb)
+        return geo.outer_point(peer.screens, geo.OPPOSITE[e], t)
 
     def _exit_point(self):
         """Where the cursor lands on the server, or None if still on the other computer."""
-        sx0, sy0, sx1, sy1 = self.sb
-        cx0, cy0, cx1, cy1 = self.active.cb
-        e, vx, vy = self.active.edge, self.vx, self.vy
-        if e == "right" and vx < cx0:
-            return sx1 - 3, _map(vy, cy0, cy1, sy0, sy1)
-        if e == "left" and vx > cx1 - 1:
-            return sx0 + 2, _map(vy, cy0, cy1, sy0, sy1)
-        if e == "bottom" and vy < cy0:
-            return _map(vx, cx0, cx1, sx0, sx1), sy1 - 3
-        if e == "top" and vy > cy1 - 1:
-            return _map(vx, cx0, cx1, sx0, sx1), sy0 + 2
-        return None
+        peer, vx, vy = self.active, self.vx, self.vy
+        e = peer.edge
+        if not geo.beyond(peer.screens, vx, vy, geo.OPPOSITE[e]):
+            return None
+        t = geo.map_along(e, geo.along(e, vx, vy), peer.cb, self.sb)
+        return geo.outer_point(self.screens, e, t, inset=2)
 
     # ---- switching ----
     def _enter_locked(self, peer, cx, cy):
@@ -353,7 +368,7 @@ class Server:
             self._leave_locked(*self._server_center())
         if nxt:
             cx0, cy0, cx1, cy1 = nxt.cb
-            self._enter_locked(nxt, (cx0 + cx1) / 2.0, (cy0 + cy1) / 2.0)
+            self._enter_locked(nxt, *geo.clamp(nxt.screens, (cx0 + cx1) / 2.0, (cy0 + cy1) / 2.0))
 
     # ---- events from the capture layer; return True to swallow locally ----
     def is_remote(self):
@@ -368,6 +383,7 @@ class Server:
                             self._enter_locked(peer, *self._entry_point(peer, x, y))
                             return True
                 return False
+            prev = (self.vx, self.vy)
             self.vx += dx
             self.vy += dy
             if not self.remote_buttons:
@@ -375,9 +391,7 @@ class Server:
                 if out:
                     self._leave_locked(*out)
                     return True
-            cx0, cy0, cx1, cy1 = self.active.cb
-            self.vx = min(max(self.vx, cx0), cx1 - 1)
-            self.vy = min(max(self.vy, cy0), cy1 - 1)
+            self.vx, self.vy = geo.clamp(self.active.screens, self.vx, self.vy, prev)
             self._send({"t": "m", "x": round(self.vx), "y": round(self.vy)})
             return True
 
@@ -479,10 +493,10 @@ class Client:
             s = servers[0]
             return s["name"], s["ip"], s["port"]
         if len(servers) > 1:
-            self.log("Meerdere computers met mouseshare gevonden: kies er een in de instellingen.")
+            self.log(T("Meerdere computers met mouseshare gevonden: kies er een in de instellingen."))
             return None
-        self.log("Zoekt %s op het netwerk... (staat mouseshare daar aan?)"
-                 % (self.server_name or "de computer met de muis"))
+        self.log(T("Zoekt %s op het netwerk... (staat mouseshare daar aan?)")
+                 % (self.server_name or T("de computer met de muis")))
         return None
 
     def run(self):
@@ -515,13 +529,14 @@ class Client:
                 from discovery import computer_name
                 info = client_handshake(chan, self.key, {"os": self.p.name,
                                                          "name": self.name or computer_name(),
-                                                         "bounds": self.p.screen_bounds()})
+                                                         "bounds": self.p.screen_bounds(),
+                                                         "screens": screens_of(self.p)})
                 sock.settimeout(linkmod.RECV_TIMEOUT)
                 link = Link(chan)
                 self.session.attach(link)
                 self.peer_name = name
                 self.connected = True
-                self.log("Verbonden met %s (%s). Beweeg de muis over de rand van dat scherm."
+                self.log(T("Verbonden met %s (%s). Beweeg de muis over de rand van dat scherm.")
                          % (name, OS_NAMES.get(info.get("os"), "?")))
                 if self.on_connected:
                     self.on_connected(name, ip)
@@ -549,12 +564,12 @@ class Client:
                         self.clip.handle(msg)
             except AuthError as e:
                 if not self._stop.is_set():
-                    self.log("Inloggen bij %s mislukt: %s." % (name, e))
+                    self.log(T("Inloggen bij %s mislukt: %s.") % (name, T(str(e))))
             except (OSError, ValueError, KeyError) as e:
                 if not self._stop.is_set():
                     if self.connected:
                         print("verbinding verbroken: %r" % e)
-                    self.log("Zoekt %s... (staat mouseshare daar aan?)" % name)
+                    self.log(T("Zoekt %s... (staat mouseshare daar aan?)") % name)
             finally:
                 self.connected = False
                 inj.release_all()

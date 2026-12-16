@@ -7,14 +7,15 @@ the Tk thread itself. Every method here must be called from the Tk thread.
 import sys
 import threading
 
+from i18n import T
+
 
 def create_tray(icon_dir, on_show, on_toggle, on_quit, on_update=None):
     """Returns a tray object, or None if this system has none available."""
     try:
         if sys.platform == "darwin":
             return MacTray(icon_dir, on_show, on_toggle, on_quit, on_update)
-        if sys.platform == "win32":
-            return WinTray(icon_dir, on_show, on_toggle, on_quit, on_update)
+        return PystrayTray(icon_dir, on_show, on_toggle, on_quit, on_update)  # Windows, Linux
     except Exception:
         import traceback
         traceback.print_exc()
@@ -55,15 +56,15 @@ class MacTray:
 
         menu = AppKit.NSMenu.alloc().init()
         menu.setAutoenablesItems_(False)
-        self.status_item = self._add(menu, "Gestopt", None)
+        self.status_item = self._add(menu, T("Gestopt"), None)
         self.status_item.setEnabled_(False)
         menu.addItem_(AppKit.NSMenuItem.separatorItem())
-        self._add(menu, "Instellingen tonen…", "show:")
-        self.toggle_item = self._add(menu, "Start", "toggle:")
+        self._add(menu, T("Venster tonen…"), "show:")
+        self.toggle_item = self._add(menu, T("Start"), "toggle:")
         if on_update:
-            self._add(menu, "Zoeken naar updates…", "update:")
+            self._add(menu, T("Zoeken naar updates…"), "update:")
         menu.addItem_(AppKit.NSMenuItem.separatorItem())
-        self._add(menu, "mouseshare afsluiten", "quit:", key="q")
+        self._add(menu, T("mouseshare afsluiten"), "quit:", key="q")
         self.item.setMenu_(menu)
 
     def _add(self, menu, title, action, key=""):
@@ -75,7 +76,7 @@ class MacTray:
 
     def set_status(self, text, running, connected):
         self.status_item.setTitle_(_short(text, 60))
-        self.toggle_item.setTitle_("Stop" if running else "Start")
+        self.toggle_item.setTitle_(T("Stop") if running else T("Start"))
         self.item.button().setAppearsDisabled_(not connected)
         self.item.button().setToolTip_("mouseshare: " + text)
 
@@ -110,7 +111,7 @@ class MacTray:
         self.ak.NSStatusBar.systemStatusBar().removeStatusItem_(self.item)
 
 
-class WinTray:
+class PystrayTray:
     def __init__(self, icon_dir, on_show, on_toggle, on_quit, on_update=None):
         import os
 
@@ -121,18 +122,18 @@ class WinTray:
         grey = ImageEnhance.Color(base).enhance(0.0)
         grey.putalpha(base.getchannel("A").point(lambda a: a * 0.6))
         self.images = {True: base, False: grey}
-        self.status = "Gestopt"
+        self.status = T("Gestopt")
         self.running = False
         item = pystray.MenuItem
         items = [
             item(lambda i: _short(self.status, 60), None, enabled=False),
             pystray.Menu.SEPARATOR,
-            item("Instellingen tonen", lambda: on_show(), default=True),
-            item(lambda i: "Stop" if self.running else "Start", lambda: on_toggle()),
+            item(T("Venster tonen"), lambda: on_show(), default=True),
+            item(lambda i: T("Stop") if self.running else T("Start"), lambda: on_toggle()),
         ]
         if on_update:
-            items.append(item("Zoeken naar updates…", lambda: on_update()))
-        items += [pystray.Menu.SEPARATOR, item("mouseshare afsluiten", lambda: on_quit())]
+            items.append(item(T("Zoeken naar updates…"), lambda: on_update()))
+        items += [pystray.Menu.SEPARATOR, item(T("mouseshare afsluiten"), lambda: on_quit())]
         menu = pystray.Menu(*items)
         self.icon = pystray.Icon("mouseshare", grey, "mouseshare", menu)
         threading.Thread(target=self.icon.run, daemon=True).start()

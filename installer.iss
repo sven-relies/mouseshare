@@ -32,8 +32,16 @@ CloseApplications=force
 Name: "dutch"; MessagesFile: "compiler:Languages\Dutch.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[CustomMessages]
+dutch.AdminMode=Ook vensters met beheerrechten bedienen (Taakbeheer, installaties)
+english.AdminMode=Also control windows with administrator rights (Task Manager, installers)
+dutch.Options=Opties:
+english.Options=Options:
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+; mouseshare runs elevated through a scheduled task, without a UAC prompt each time (see elevate.py).
+Name: "adminmode"; Description: "{cm:AdminMode}"; GroupDescription: "{cm:Options}"
 
 [Files]
 Source: "dist\mouseshare\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -46,13 +54,16 @@ Name: "{autodesktop}\mouseshare"; Filename: "{app}\mouseshare.exe"; Tasks: deskt
 ; Let the other computer connect (only mouseshare.exe, only incoming).
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""mouseshare"""; Flags: runhidden
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""mouseshare"" dir=in action=allow program=""{app}\mouseshare.exe"" enable=yes profile=private,domain,public"; Flags: runhidden; StatusMsg: "Firewall instellen..."
-Filename: "{app}\mouseshare.exe"; Description: "{cm:LaunchProgram,mouseshare}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\mouseshare.exe"; Parameters: "--install-task"; Flags: runhidden waituntilterminated; Tasks: adminmode; StatusMsg: "Beheerrechten instellen..."
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN mouseshare /F"; Flags: runhidden; Tasks: not adminmode
+Filename: "{app}\mouseshare.exe"; Description: "{cm:LaunchProgram,mouseshare}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 ; After an update from within the app (silent install): start the new version again.
 Filename: "{app}\mouseshare.exe"; Flags: nowait runasoriginaluser; Check: WizardSilent
 
 [UninstallRun]
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""mouseshare"""; Flags: runhidden; RunOnceId: "RemoveFirewallRule"
 Filename: "{sys}\taskkill.exe"; Parameters: "/f /im mouseshare.exe"; Flags: runhidden; RunOnceId: "StopApp"
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN mouseshare /F"; Flags: runhidden; RunOnceId: "RemoveAdminTask"
 
 [Registry]
 ; The app itself writes this value when you tick "start at login"; remove it on uninstall.

@@ -10,6 +10,7 @@ import traceback
 import Quartz as Q
 
 from keymap import MAC_MEDIA, MAC_MEDIA_TO_NAME, MAC_TO_NAME, NAME_TO_MAC
+from i18n import T
 
 _SHIFT = Q.kCGEventFlagMaskShift
 _CTRL = Q.kCGEventFlagMaskControl
@@ -57,9 +58,13 @@ def _allow_background_cursor_hiding():
         return False
 
 
-def _display_bounds():
+def _display_rects():
     err, ids, count = Q.CGGetActiveDisplayList(16, None, None)
-    rects = [Q.CGDisplayBounds(d) for d in ids[:count]] or [Q.CGDisplayBounds(Q.CGMainDisplayID())]
+    return [Q.CGDisplayBounds(d) for d in ids[:count]] or [Q.CGDisplayBounds(Q.CGMainDisplayID())]
+
+
+def _display_bounds():
+    rects = _display_rects()
     minx = min(r.origin.x for r in rects)
     miny = min(r.origin.y for r in rects)
     maxx = max(r.origin.x + r.size.width for r in rects)
@@ -84,6 +89,10 @@ class MacPlatform:
     # ---- general ----
     def screen_bounds(self):
         return _display_bounds()
+
+    def screens(self):
+        return [[int(r.origin.x), int(r.origin.y), int(r.origin.x + r.size.width),
+                 int(r.origin.y + r.size.height)] for r in _display_rects()]
 
     # ---- clipboard (NSPasteboard) ----
     def __init_pasteboard(self):
@@ -224,10 +233,10 @@ class MacPlatform:
             mask, self._callback, None,
         )
         if not self.tap:
-            self._error = (
-                "Kan toetsenbord/muis niet uitlezen. Geef je Terminal (of Python) toegang via\n"
+            self._error = T(
+                "Kan toetsenbord/muis niet uitlezen. Geef mouseshare toegang via\n"
                 "Systeeminstellingen > Privacy en beveiliging > Toegankelijkheid én Invoermonitoring,\n"
-                "en start daarna de Terminal opnieuw."
+                "en start mouseshare daarna opnieuw."
             )
             ready.set()
             return

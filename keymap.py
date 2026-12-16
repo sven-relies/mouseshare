@@ -88,3 +88,17 @@ MODIFIERS = {"lshift", "rshift", "lctrl", "rctrl", "lalt", "ralt", "lcmd", "rcmd
 # Mac Cmd <-> Windows Ctrl, so Cmd+C on the Mac does Ctrl+C on Windows
 # (and Ctrl+C on Windows does Cmd+C on the Mac).
 CMD_CTRL_SWAP = {"lcmd": "lctrl", "rcmd": "rctrl", "lctrl": "lcmd", "rctrl": "rcmd"}
+
+# Linux: evdev key codes (X11 keycode = evdev code + 8). For most keys this is
+# the Windows scancode; extended keys and a few others differ.
+_EVDEV_DIFFERENT = {
+    "rctrl": 97, "ralt": 100, "lcmd": 125, "rcmd": 126, "menu": 127,
+    "insert": 110, "delete": 111, "home": 102, "end": 107, "pageup": 104, "pagedown": 109,
+    "left": 105, "right": 106, "up": 103, "down": 108, "printscreen": 99,
+    "kp_divide": 98, "kp_enter": 96, "kp_equal": 117, "numlock": 69,
+    "f13": 183, "f14": 184, "f15": 185, "pause": 119,
+    "mute": 113, "vol_down": 114, "vol_up": 115, "next": 163, "play": 164, "prev": 165, "stop": 166,
+}
+NAME_TO_EVDEV = {n: w[0] for n, w in NAME_TO_WIN.items()}
+NAME_TO_EVDEV.update(_EVDEV_DIFFERENT)
+EVDEV_TO_NAME = {v: k for k, v in NAME_TO_EVDEV.items()}

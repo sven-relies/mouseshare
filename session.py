@@ -11,6 +11,7 @@ need its password.
 
 import threading
 import time
+from i18n import T
 
 POLL = 1.5
 ASKED_TIMEOUT = 60.0  # a lock we were asked for that never showed up is forgotten after this
@@ -85,7 +86,7 @@ class SessionSync:
                 self._send(msg, skip=source)
                 if not self._locked():
                     self._asked_at = time.time()
-                    self.log("Een andere computer is vergrendeld: deze ook.")
+                    self.log(T("Een andere computer is vergrendeld: deze ook."))
                     self.p.lock_screen()
             return True
         if t == "wake":

@@ -33,13 +33,14 @@ if exist dist\mouseshare rmdir /s /q dist\mouseshare
   --add-data "%CD%\assets\icon.ico;assets" ^
   --add-data "%CD%\assets\icon.png;assets" ^
   --hidden-import pystray._win32 ^
-  --exclude-module plat_mac --exclude-module Quartz ^
+  --collect-data sv_ttk ^
+  --exclude-module plat_mac --exclude-module plat_linux --exclude-module Quartz ^
   --workpath build\pyinstaller --specpath build --distpath dist ^
   app.py || goto :fail
 
 echo ==^> Controle: start de gebouwde app
 del "%APPDATA%\mouseshare\mouseshare.log" >nul 2>nul
-dist\mouseshare\mouseshare.exe --smoke-test
+dist\mouseshare\mouseshare.exe --smoke-test --screenshot "%CD%\dist\screenshot-windows.png"
 findstr /c:"smoke test ok" "%APPDATA%\mouseshare\mouseshare.log" >nul || (
   echo De gebouwde app start niet goed. Zie %APPDATA%\mouseshare\mouseshare.log
   goto :fail

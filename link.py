@@ -21,6 +21,7 @@ import shutil
 import threading
 import time
 import uuid
+from i18n import T
 
 HEARTBEAT = 1.0          # seconds of silence before sending a heartbeat
 RECV_TIMEOUT = 10.0      # seconds without anything received = connection lost
@@ -142,7 +143,7 @@ class ClipSync:
             total = sum(e[2] or 0 for e in entries)
             nfiles = sum(1 for e in entries if e[2] is not None)
             if total > FILE_LIMIT:
-                self.log("Gekopieerde bestanden zijn te groot (%d MB, max %d MB): niet meegestuurd."
+                self.log(T("Gekopieerde bestanden zijn te groot (%d MB, max %d MB): niet meegestuurd.")
                          % (total >> 20, FILE_LIMIT >> 20))
                 return None
             link.add_bulk(self._file_stream(entries, nfiles, total))
@@ -198,7 +199,7 @@ class ClipSync:
             self._incoming = {"id": msg["id"], "kind": "files", "dir": folder, "file": None,
                               "tops": [_safe_rel(x) for x in msg.get("tops", [])]}
             if msg.get("size", 0) > 20 * 1024 * 1024:
-                self.log("Bestanden ontvangen (%d MB)..." % (msg["size"] >> 20))
+                self.log(T("Bestanden ontvangen (%d MB)...") % (msg["size"] >> 20))
             return True
         if t == "image":
             self._close_incoming()
@@ -232,15 +233,15 @@ class ClipSync:
             self._incoming = None
             self.p.set_clipboard_content(inc["text"], bytes(inc["buf"]))
             self._mark_set()
-            self.log("Afbeelding gekopieerd: plak met %s." % ("Cmd+V" if self.p.name == "mac" else "Ctrl+V"))
+            self.log(T("Afbeelding gekopieerd: plak met %s.") % ("Cmd+V" if self.p.name == "mac" else "Ctrl+V"))
         elif t == "files_end":
             self._close_incoming()
             paths = [os.path.join(inc["dir"], top) for top in inc["tops"]]
             self.p.set_clipboard_files(paths)
             self._mark_set()
             n = len(paths)
-            self.log("%d %s gekopieerd: plak met %s." % (
-                n, "bestand/map" if n == 1 else "bestanden/mappen",
+            self.log(T("%d %s gekopieerd: plak met %s.") % (
+                n, T("bestand/map") if n == 1 else T("bestanden/mappen"),
                 "Cmd+V" if self.p.name == "mac" else "Ctrl+V"))
         else:
             return False

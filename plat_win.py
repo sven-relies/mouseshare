@@ -11,6 +11,7 @@ from ctypes import wintypes as W
 
 from imagefmt import dib_to_png as _dib_to_png, png_to_dib as _png_to_dib
 from keymap import NAME_TO_WIN, WIN_TO_NAME, WIN_VK_EXTENDED, WIN_VK_KEYS, WIN_VK_TO_NAME
+from i18n import T
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -209,6 +210,22 @@ def _virtual_bounds():
     return [x, y, x + w, y + h]
 
 
+_MONITORENUMPROC = ctypes.WINFUNCTYPE(W.BOOL, W.HMONITOR, W.HDC, ctypes.POINTER(W.RECT), W.LPARAM)
+
+
+def _monitor_rects():
+    """One [x0, y0, x1, y1] per monitor, in virtual-desktop pixels."""
+    rects = []
+
+    def cb(hmon, hdc, rect, data):
+        r = rect.contents
+        rects.append([r.left, r.top, r.right, r.bottom])
+        return True
+
+    user32.EnumDisplayMonitors(None, None, _MONITORENUMPROC(cb), 0)
+    return rects
+
+
 def _open_clipboard():
     for _ in range(10):
         if user32.OpenClipboard(None):
@@ -230,6 +247,9 @@ class WinPlatform:
     # ---- general ----
     def screen_bounds(self):
         return _virtual_bounds()
+
+    def screens(self):
+        return _monitor_rects() or [_virtual_bounds()]
 
     def get_clipboard(self):
         if not _open_clipboard():
@@ -387,7 +407,7 @@ class WinPlatform:
         mh = user32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_cb, hmod, 0)
         kh = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._key_cb, hmod, 0)
         if not mh or not kh:
-            self._error = "Kan geen muis/toetsenbord-hooks installeren (fout %d)" % ctypes.get_last_error()
+            self._error = T("Kan muis en toetsenbord niet uitlezen (Windows-fout %d).") % ctypes.get_last_error()
             for h in (mh, kh):
                 if h:
                     user32.UnhookWindowsHookEx(h)

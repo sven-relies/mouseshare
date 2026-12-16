@@ -20,6 +20,8 @@ import socket
 import struct
 import threading
 
+from i18n import T
+
 DEFAULT_PORT = 24850
 MAX_FRAME = 8 * 1024 * 1024
 PROTOCOL_VERSION = 1
@@ -148,7 +150,7 @@ def client_handshake(chan, key, info):
     chan.send({"nonce": nc.hex(), "proof": _h(key, b"client", ns, nc).hex(), "info": info})
     msg = chan.recv()
     if "error" in msg:
-        raise AuthError(msg["error"])
+        raise AuthError(T(msg["error"]))
     if not hmac.compare_digest(bytes.fromhex(msg["proof"]), _h(key, b"server", ns, nc)):
         raise AuthError("server kent het wachtwoord niet")
     chan._set_keys(key, ns, nc, is_server=False)
