@@ -1,6 +1,11 @@
 # Builds both installers on GitHub's own Mac and Windows machines.
 # Run it from the Actions tab ("Run workflow") or by pushing a tag like v1.0.0.
-# The files appear under the run as "Artifacts".
+# For a tag, a GitHub Release is created with both installers.
+#
+# Secrets (Settings > Secrets and variables > Actions), all optional:
+#   UPDATE_TOKEN       read-only token for this repo: enables the in-app update function
+#   MAC_SIGN_P12       base64 of a .p12 code signing certificate (keeps macOS
+#   MAC_SIGN_PASSWORD  permissions across updates); without it: ad-hoc signature
 name: build
 
 on:
@@ -16,11 +21,20 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
+      - name: Build info (update token)
+        shell: bash
+        env:
+          UPDATE_TOKEN: ${{ secrets.UPDATE_TOKEN }}
+        run: python .github/write_build_info.py
       - name: Build installer
         shell: cmd
         env:
           CI: "1"
         run: build_windows.bat
+      - name: Show app log
+        if: always()
+        shell: bash
+        run: cat "$APPDATA/mouseshare/mouseshare.log" || true
       - uses: actions/upload-artifact@v5
         with:
           name: mouseshare-windows
@@ -28,13 +42,42 @@ jobs:
 
   mac:
     runs-on: macos-latest
+    env:
+      MAC_SIGN_P12: ${{ secrets.MAC_SIGN_P12 }}
+      MAC_SIGN_PASSWORD: ${{ secrets.MAC_SIGN_PASSWORD }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
+      - name: Build info (update token)
+        env:
+          UPDATE_TOKEN: ${{ secrets.UPDATE_TOKEN }}
+        run: python .github/write_build_info.py
+      - name: Signing certificate
+        if: env.MAC_SIGN_P12 != ''
+        run: |
+          KC="$RUNNER_TEMP/sign.keychain-db"
+          echo "$MAC_SIGN_P12" | base64 --decode > "$RUNNER_TEMP/sign.p12"
+          security create-keychain -p ci "$KC"
+          security set-keychain-settings "$KC"
+          security unlock-keychain -p ci "$KC"
+          security import "$RUNNER_TEMP/sign.p12" -k "$KC" -P "$MAC_SIGN_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k ci "$KC" > /dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          # Self-signed: tell this build machine to trust it for code signing.
+          security find-certificate -c mouseshare-signing -p "$KC" > "$RUNNER_TEMP/cert.pem"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/cert.pem"
+          ID=$(security find-identity -v -p codesigning "$KC" | awk '/1\)/{print $2; exit}')
+          if [ -z "$ID" ]; then echo "::warning::Certificaat niet bruikbaar, ad-hoc ondertekenen"; exit 0; fi
+          echo "SIGN_IDENTITY=$ID" >> "$GITHUB_ENV"
+          echo "SIGN_KEYCHAIN=$KC" >> "$GITHUB_ENV"
+          rm -f "$RUNNER_TEMP/sign.p12"
       - name: Build dmg
         run: PYTHON=python ./build_mac.sh
+      - name: Show app log
+        if: always()
+        run: cat "$HOME/Library/Application Support/mouseshare/mouseshare.log" || true
       - uses: actions/upload-artifact@v5
         with:
           name: mouseshare-mac
@@ -63,13 +106,8 @@ jobs:
         run: gh run download "${{ github.run_id }}" -D out
       - name: Create release
         run: |
-          cat > notes.md <<NOTES
-          ## Installeren
-
-          **Mac** (Apple Silicon, M1 of nieuwer): download \`mouseshare-${TAG#v}-mac.dmg\`, open hem en sleep mouseshare naar Programma's. Zegt macOS dat mouseshare *niet geopend* kan worden? Klik *Gereed*, ga naar *Systeeminstellingen → Privacy en beveiliging*, scrol naar beneden en klik bij mouseshare op *Toch openen*. Geef daarna toegang bij *Systeeminstellingen → Privacy en beveiliging → Toegankelijkheid* (en *Invoermonitoring* als de muis aan de Mac zit) en open mouseshare opnieuw.
-
-          **Windows**: download \`mouseshare-${TAG#v}-windows-setup.exe\` en start hem. Waarschuwt SmartScreen? Klik *Meer informatie* → *Toch uitvoeren*.
-
-          Open mouseshare daarna op beide computers, kies welke de muis heeft, vul hetzelfde wachtwoord in en klik **Start**.
-          NOTES
+          {
+            if [ -f "release-notes/$TAG.md" ]; then cat "release-notes/$TAG.md"; echo; fi
+            cat .github/install-notes.md
+          } | sed "s/{VERSION}/${TAG#v}/g" > notes.md
           gh release create "$TAG" out/*/* --title "mouseshare ${TAG#v}" --notes-file notes.md

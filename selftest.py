@@ -372,6 +372,15 @@ class WindowsClipboard(unittest.TestCase):
             p.stop_capture()
 
 
+class Updater(unittest.TestCase):
+    def test_versions(self):
+        import updater
+        v = updater.parse_version
+        self.assertGreater(v("v1.10.0"), v("1.9.9"))
+        self.assertEqual(v("v1.2"), (1, 2, 0))
+        self.assertGreater(v("v1.2.0"), v("1.1.0"))
+
+
 class Keymap(unittest.TestCase):
     def test_tables_are_unique(self):
         names = [n for n, _, _ in keymap.KEYS]

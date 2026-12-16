@@ -5,13 +5,13 @@ van het scherm en hij gaat verder op de andere computer; het toetsenbord gaat me
 
 ## Installeren
 
-**Mac**: open `mouseshare-1.1.0-mac.dmg` en sleep **mouseshare** naar **Programma's**.
+**Mac**: open `mouseshare-<versie>-mac.dmg` en sleep **mouseshare** naar **Programma's**.
 Bij de eerste keer Start vraagt macOS om toestemming: zet mouseshare aan bij
 *Systeeminstellingen > Privacy en beveiliging > Toegankelijkheid* (en
 *Invoermonitoring* als de muis aan de Mac zit). Sluit mouseshare daarna af en open
 het opnieuw.
 
-**Windows**: start `mouseshare-1.1.0-windows-setup.exe` en klik door de installatie.
+**Windows**: start `mouseshare-<versie>-windows-setup.exe` en klik door de installatie.
 De installer zet mouseshare in het Startmenu en regelt de Windows Firewall.
 
 > Omdat de apps niet bij Apple/Microsoft geregistreerd zijn, waarschuwt je computer
@@ -44,6 +44,8 @@ Wat het kan:
 - De computers vinden elkaar automatisch, ook als het IP-adres verandert
 - Alles is versleuteld met je wachtwoord
 - **Ctrl+Alt+Shift+L** springt direct naar het andere scherm en terug
+- **Updates**: mouseshare meldt zelf als er een nieuwe versie is en werkt zichzelf bij
+  (of kies *Zoeken naar updates…* in het menu). Werk altijd beide computers bij.
 
 ## Installers bouwen
 
@@ -61,7 +63,17 @@ van python.org (vink *Add to PATH* aan), kopieer deze map naar de pc en dubbelkl
 workflow *build* (tabblad Actions). De installers staan daarna bij de run onder
 *Artifacts*.
 
-Versie ophogen: pas `VERSION` aan in `app.py`.
+**Nieuwe versie uitbrengen**: pas `VERSION` aan in `app.py`, zet wat er nieuw is in
+`release-notes/v<versie>.md`, en push een tag `v<versie>`. GitHub bouwt dan beide
+installers en maakt de release; de apps melden hem vanzelf.
+
+**Geheimen in GitHub** (*Settings > Secrets and variables > Actions*):
+- `UPDATE_TOKEN`: een *fine-grained* GitHub-token met alleen leesrechten
+  (*Contents: Read-only*) op deze repository. Zonder dit token heeft de app geen
+  update-functie. Verloopt het token, maak dan een nieuw en bouw een nieuwe versie.
+- `MAC_SIGN_P12` + `MAC_SIGN_PASSWORD`: een vast (zelfgemaakt) ondertekeningscertificaat,
+  zodat macOS de toestemmingen onthoudt na een update. Zonder: na elke update opnieuw
+  toestemming geven op de Mac.
 
 ## Bekende beperkingen
 - Gebruik op beide computers dezelfde toetsenbordindeling.
@@ -81,4 +93,5 @@ Versie ophogen: pas `VERSION` aan in `app.py`.
 - `link.py`: verzenden met voorrang voor de muis, hartslag, klembord en bestanden
 - `discovery.py`: elkaar automatisch vinden op het netwerk
 - `tray.py`: icoon in de menubalk / het systeemvak
+- `updater.py`: nieuwe versies zoeken, downloaden en installeren
 - Tests: `python selftest.py`

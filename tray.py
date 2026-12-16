@@ -8,13 +8,13 @@ import sys
 import threading
 
 
-def create_tray(icon_dir, on_show, on_toggle, on_quit):
+def create_tray(icon_dir, on_show, on_toggle, on_quit, on_update=None):
     """Returns a tray object, or None if this system has none available."""
     try:
         if sys.platform == "darwin":
-            return MacTray(icon_dir, on_show, on_toggle, on_quit)
+            return MacTray(icon_dir, on_show, on_toggle, on_quit, on_update)
         if sys.platform == "win32":
-            return WinTray(icon_dir, on_show, on_toggle, on_quit)
+            return WinTray(icon_dir, on_show, on_toggle, on_quit, on_update)
     except Exception:
         import traceback
         traceback.print_exc()
@@ -22,7 +22,7 @@ def create_tray(icon_dir, on_show, on_toggle, on_quit):
 
 
 class MacTray:
-    def __init__(self, icon_dir, on_show, on_toggle, on_quit):
+    def __init__(self, icon_dir, on_show, on_toggle, on_quit, on_update=None):
         import os
 
         import AppKit
@@ -40,6 +40,10 @@ class MacTray:
             def quit_(self, sender):
                 on_quit()
 
+            def update_(self, sender):
+                if on_update:
+                    on_update()
+
         self.target = Target.alloc().init()
         bar = AppKit.NSStatusBar.systemStatusBar()
         self.item = bar.statusItemWithLength_(AppKit.NSVariableStatusItemLength)
@@ -56,6 +60,8 @@ class MacTray:
         menu.addItem_(AppKit.NSMenuItem.separatorItem())
         self._add(menu, "Instellingen tonen…", "show:")
         self.toggle_item = self._add(menu, "Start", "toggle:")
+        if on_update:
+            self._add(menu, "Zoeken naar updates…", "update:")
         menu.addItem_(AppKit.NSMenuItem.separatorItem())
         self._add(menu, "mouseshare afsluiten", "quit:", key="q")
         self.item.setMenu_(menu)
@@ -86,7 +92,7 @@ class MacTray:
 
 
 class WinTray:
-    def __init__(self, icon_dir, on_show, on_toggle, on_quit):
+    def __init__(self, icon_dir, on_show, on_toggle, on_quit, on_update=None):
         import os
 
         import pystray
@@ -99,14 +105,16 @@ class WinTray:
         self.status = "Gestopt"
         self.running = False
         item = pystray.MenuItem
-        menu = pystray.Menu(
+        items = [
             item(lambda i: _short(self.status, 60), None, enabled=False),
             pystray.Menu.SEPARATOR,
             item("Instellingen tonen", lambda: on_show(), default=True),
             item(lambda i: "Stop" if self.running else "Start", lambda: on_toggle()),
-            pystray.Menu.SEPARATOR,
-            item("mouseshare afsluiten", lambda: on_quit()),
-        )
+        ]
+        if on_update:
+            items.append(item("Zoeken naar updates…", lambda: on_update()))
+        items += [pystray.Menu.SEPARATOR, item("mouseshare afsluiten", lambda: on_quit())]
+        menu = pystray.Menu(*items)
         self.icon = pystray.Icon("mouseshare", grey, "mouseshare", menu)
         threading.Thread(target=self.icon.run, daemon=True).start()
 

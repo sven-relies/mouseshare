@@ -47,6 +47,8 @@ Name: "{autodesktop}\mouseshare"; Filename: "{app}\mouseshare.exe"; Tasks: deskt
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""mouseshare"""; Flags: runhidden
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""mouseshare"" dir=in action=allow program=""{app}\mouseshare.exe"" enable=yes profile=private,domain,public"; Flags: runhidden; StatusMsg: "Firewall instellen..."
 Filename: "{app}\mouseshare.exe"; Description: "{cm:LaunchProgram,mouseshare}"; Flags: nowait postinstall skipifsilent
+; After an update from within the app (silent install): start the new version again.
+Filename: "{app}\mouseshare.exe"; Flags: nowait runasoriginaluser; Check: WizardSilent
 
 [UninstallRun]
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""mouseshare"""; Flags: runhidden; RunOnceId: "RemoveFirewallRule"

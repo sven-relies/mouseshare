@@ -13,7 +13,7 @@ import threading
 import time
 
 APP_NAME = "mouseshare"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 FROZEN = getattr(sys, "frozen", False)
 INSTANCE_PORT = 24851  # localhost-only: keeps the app single and lets a 2nd launch show the window
 AUTO = "Automatisch zoeken"
@@ -57,13 +57,16 @@ from tkinter import messagebox, ttk  # noqa: E402
 from discovery import Finder  # noqa: E402
 from mouseshare import Client, Server, load_platform, local_ip  # noqa: E402
 from net import DEFAULT_PORT, derive_key  # noqa: E402
+import updater  # noqa: E402
 from tray import create_tray  # noqa: E402
 
 CONFIG_PATH = os.path.join(data_dir(), "config.json")
 RECV_DIR = os.path.join(data_dir(), "ontvangen")
 EDGES = [("rechts", "right"), ("links", "left"), ("boven", "top"), ("onder", "bottom")]
 DEFAULTS = {"role": "server", "edge": "right", "host": "", "server_name": "", "swap": True,
-            "invert_scroll": False, "hide_cursor": True, "key": "", "port": DEFAULT_PORT}
+            "invert_scroll": False, "hide_cursor": True, "key": "", "port": DEFAULT_PORT,
+            "auto_update": True}
+UPDATE_EVERY_MS = 6 * 3600 * 1000
 
 
 def load_config():
@@ -178,7 +181,9 @@ class App:
             self.tray = create_tray(resource_dir(),
                                     on_show=lambda: post(("show", None)),
                                     on_toggle=lambda: post(("toggle", None)),
-                                    on_quit=lambda: post(("quit", None)))
+                                    on_quit=lambda: post(("quit", None)),
+                                    on_update=(lambda: post(("check_update", True)))
+                                    if updater.available() else None)
         if instance_sock is not None:
             threading.Thread(target=self._instance_listener, args=(instance_sock,), daemon=True).start()
 
@@ -187,6 +192,9 @@ class App:
         self._update_tray("Gestopt")
         root.after(100, self._poll)
         root.after(500, self._refresh_found)
+        self.updating = False
+        if updater.available():
+            root.after(15000, self._auto_check)
 
         if autostart_launch and self.cfg["key"]:
             self.start()
@@ -269,6 +277,19 @@ class App:
             cb.state(["disabled"])
         row += 1
 
+        upd = ttk.Frame(f)
+        upd.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self.auto_update = tk.BooleanVar(value=c["auto_update"])
+        au = ttk.Checkbutton(upd, text="Automatisch op updates controleren", variable=self.auto_update,
+                             command=self._on_auto_update)
+        au.pack(side="left")
+        self.update_btn = ttk.Button(upd, text="Nu controleren", command=lambda: self.check_update(True))
+        self.update_btn.pack(side="right")
+        if not updater.available():
+            au.state(["disabled"])
+            self.update_btn.state(["disabled"])
+        row += 1
+
         buttons = ttk.Frame(f)
         buttons.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(14, 0))
         self.start_btn = ttk.Button(buttons, text="Start", command=self.toggle)
@@ -316,6 +337,94 @@ class App:
                 self.found_label.configure(text="Nog niets gevonden. Staat mouseshare aan op de computer met de muis?")
         self.root.after(2000, self._refresh_found)
 
+    def _on_auto_update(self):
+        self.cfg["auto_update"] = self.auto_update.get()
+        save_config(self.cfg)
+
+    # ---- updates ----
+    def _auto_check(self):
+        if self.cfg.get("auto_update", True):
+            self.check_update(False)
+        self.root.after(UPDATE_EVERY_MS, self._auto_check)
+
+    def check_update(self, manual):
+        if self.updating:
+            return
+        self.updating = True
+        if manual:
+            self.update_btn.state(["disabled"])
+            self.status.set("Zoekt naar updates...")
+
+        def run():
+            try:
+                self.events.put(("update_result", (manual, updater.check(VERSION), None)))
+            except updater.UpdateError as e:
+                self.events.put(("update_result", (manual, None, str(e))))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _on_update_result(self, manual, release, error):
+        self.updating = False
+        if updater.available():
+            self.update_btn.state(["!disabled"])
+        if error:
+            print("update-controle: " + error)
+            if manual:
+                self.status.set("Controleren op updates mislukt.")
+                messagebox.showwarning(APP_NAME, "Controleren op updates mislukt: %s." % error)
+            return
+        if not release:
+            if manual:
+                self.status.set("Je hebt de nieuwste versie (%s)." % VERSION)
+                messagebox.showinfo(APP_NAME, "Je hebt de nieuwste versie (%s)." % VERSION)
+            return
+        if not manual and self.cfg.get("skip_version") == release["version"]:
+            return
+        self.show()
+        notes = release["notes"].strip()
+        if len(notes) > 900:
+            notes = notes[:900] + "…"
+        answer = messagebox.askyesnocancel(
+            APP_NAME,
+            "Er is een nieuwe versie: %s (je hebt %s).\n\n%s\n\nNu bijwerken? mouseshare start daarna "
+            "vanzelf opnieuw.\n\n(Nee = deze versie overslaan, Annuleren = later)"
+            % (release["version"], VERSION, notes))
+        if answer is None:
+            return
+        if answer is False:
+            self.cfg["skip_version"] = release["version"]
+            save_config(self.cfg)
+            return
+        self._download_update(release)
+
+    def _download_update(self, release):
+        self.updating = True
+        self.update_btn.state(["disabled"])
+        self.status.set("Update downloaden...")
+
+        def progress(done, total):
+            self.events.put(("update_progress", int(done * 100 / total)))
+
+        def run():
+            try:
+                self.events.put(("update_ready", updater.download(release, progress)))
+            except updater.UpdateError as e:
+                self.events.put(("update_failed", str(e)))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _install_update(self, path):
+        self.status.set("Update installeren...")
+        self.root.update()
+        self.stop(wait=True)  # gives the mouse and keyboard back first
+        try:
+            updater.install(path)
+        except updater.UpdateError as e:
+            self.updating = False
+            self.update_btn.state(["!disabled"])
+            messagebox.showerror(APP_NAME, "Bijwerken mislukt: %s." % e)
+            return False
+        self.quit()
+        return True
+
     def _on_autostart(self):
         try:
             Autostart.set(self.autostart.get())
@@ -347,6 +456,20 @@ class App:
                     if self.cfg["role"] == "client" and not self.cfg["host"] and name != self.cfg["server_name"]:
                         self.cfg["server_name"] = name  # remember it, so a new IP address is no problem
                         save_config(self.cfg)
+                elif kind == "check_update":
+                    self.check_update(data)
+                elif kind == "update_result":
+                    self._on_update_result(*data)
+                elif kind == "update_progress":
+                    self.status.set("Update downloaden... %d%%" % data)
+                elif kind == "update_ready":
+                    if self._install_update(data):
+                        return  # the app is quitting
+                elif kind == "update_failed":
+                    self.updating = False
+                    self.update_btn.state(["!disabled"])
+                    self.status.set("Update mislukt.")
+                    messagebox.showerror(APP_NAME, "Update downloaden mislukt: %s." % data)
                 elif kind == "show":
                     self.show()
                 elif kind == "toggle":
@@ -546,6 +669,7 @@ def main():
             time.sleep(1)
             tray.stop()
         root.destroy()
+        print("updates:", "aan" if updater.available() else "uit (geen sleutel)")
         print("smoke test ok")
         return
     lock = acquire_single_instance()

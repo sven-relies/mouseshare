@@ -36,9 +36,15 @@ plutil -replace CFBundleVersion -string "$VERSION" "$PLIST"
 plutil -replace LSMinimumSystemVersion -string "11.0" "$PLIST"
 plutil -replace NSLocalNetworkUsageDescription -string \
   "mouseshare verbindt via je thuisnetwerk met je andere computer en zoekt die automatisch." "$PLIST"
-# Ad-hoc signature (no Apple developer account). macOS ties the permissions
-# (Accessibility / Input Monitoring) to it: after a rebuild, grant them again.
-codesign --force --deep --sign - dist/mouseshare.app
+# macOS ties the permissions (Accessibility / Input Monitoring) to the signature.
+# With a fixed certificate (SIGN_IDENTITY, set by the GitHub workflow) they
+# survive updates. Without one: ad-hoc signature, grant them again after a rebuild.
+if [ -n "${SIGN_IDENTITY:-}" ]; then
+  codesign --force --deep --sign "$SIGN_IDENTITY" ${SIGN_KEYCHAIN:+--keychain "$SIGN_KEYCHAIN"} dist/mouseshare.app
+else
+  codesign --force --deep --sign - dist/mouseshare.app
+fi
+codesign -dr - dist/mouseshare.app 2>&1 | tail -1
 
 echo "==> Controle: start de gebouwde app"
 dist/mouseshare.app/Contents/MacOS/mouseshare --smoke-test
