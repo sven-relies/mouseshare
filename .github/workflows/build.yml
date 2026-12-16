@@ -39,3 +39,37 @@ jobs:
         with:
           name: mouseshare-mac
           path: dist/*.dmg
+
+  release:
+    # Only for version tags: puts both installers in a GitHub Release.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, mac]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check tag matches app version
+        run: |
+          VERSION=$(sed -n 's/^VERSION = "\(.*\)"/\1/p' app.py)
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "Tag $TAG past niet bij VERSION $VERSION in app.py"; exit 1
+          fi
+      - name: Download installers
+        run: gh run download "${{ github.run_id }}" -D out
+      - name: Create release
+        run: |
+          cat > notes.md <<NOTES
+          ## Installeren
+
+          **Mac** (Apple Silicon, M1 of nieuwer): download \`mouseshare-${TAG#v}-mac.dmg\`, open hem en sleep mouseshare naar Programma's. De eerste keer: rechtsklik op de app → *Open*. Geef daarna toegang bij *Systeeminstellingen → Privacy en beveiliging → Toegankelijkheid* (en *Invoermonitoring* als de muis aan de Mac zit) en open mouseshare opnieuw.
+
+          **Windows**: download \`mouseshare-${TAG#v}-windows-setup.exe\` en start hem. Waarschuwt SmartScreen? Klik *Meer informatie* → *Toch uitvoeren*.
+
+          Open mouseshare daarna op beide computers, kies welke de muis heeft, vul hetzelfde wachtwoord in en klik **Start**.
+          NOTES
+          gh release create "$TAG" out/*/* --title "mouseshare ${TAG#v}" --notes-file notes.md
