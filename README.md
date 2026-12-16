@@ -41,6 +41,7 @@ Wat het kan:
 - **Kopiëren en plakken tussen de computers**: tekst, afbeeldingen, bestanden én mappen (tot 500 MB).
   Kopieer op de ene computer, ga met de muis naar de andere en plak.
 - De muis op je hoofdcomputer verdwijnt zolang je op de andere werkt
+- **Tot vier computers** aan één muis, elk aan een eigen kant (sleep ze op hun plek bij *Schermindeling*)
 - De computers vinden elkaar automatisch, ook als het IP-adres verandert
 - Alles is versleuteld met je wachtwoord
 - **Ctrl+Alt+Shift+L** springt direct naar het andere scherm en terug

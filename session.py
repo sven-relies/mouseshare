@@ -22,7 +22,7 @@ class SessionSync:
         self.log = log
         self.enabled = enabled
         self.on_local_change = on_local_change
-        self.link = None
+        self.links = []
         self._ignore_lock_until = 0.0
         self._stop = threading.Event()
         if hasattr(plat, "is_locked"):
@@ -32,11 +32,16 @@ class SessionSync:
         self._stop.set()
 
     def attach(self, link):
-        self.link = link
+        self.links.append(link)
 
     def detach(self, link):
-        if self.link is link:
-            self.link = None
+        if link in self.links:
+            self.links.remove(link)
+
+    def _send(self, msg, skip=None):
+        for link in list(self.links):
+            if link is not skip:
+                link.send(msg)
 
     def _locked(self):
         try:
@@ -53,25 +58,28 @@ class SessionSync:
             was = locked
             if self.on_local_change:
                 self.on_local_change(locked)
-            link = self.link
-            if not (link and self.enabled):
+            if not self.enabled:
                 continue
             if locked and time.time() > self._ignore_lock_until:
-                link.send({"t": "lock"})
+                self._send({"t": "lock"})
             elif not locked:
-                link.send({"t": "wake"})
+                self._send({"t": "wake"})
 
-    def handle(self, msg):
-        """Returns True if msg was a lock/wake message."""
+    def handle(self, msg, source=None):
+        """Returns True if msg was a lock/wake message. With more computers
+        connected (on the server), it is passed on to the others as well."""
         t = msg.get("t")
         if t == "lock":
-            if self.enabled and not self._locked():
+            if self.enabled:
                 self._ignore_lock_until = time.time() + ECHO_GUARD
-                self.log("De andere computer is vergrendeld: deze ook.")
-                self.p.lock_screen()
+                self._send(msg, skip=source)
+                if not self._locked():
+                    self.log("Een andere computer is vergrendeld: deze ook.")
+                    self.p.lock_screen()
             return True
         if t == "wake":
             if self.enabled:
+                self._send(msg, skip=source)
                 self.p.wake_display()
             return True
         return False

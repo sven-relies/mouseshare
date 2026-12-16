@@ -14,7 +14,7 @@ import threading
 import time
 
 APP_NAME = "mouseshare"
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 FROZEN = getattr(sys, "frozen", False)
 INSTANCE_PORT = 24851  # localhost-only: keeps the app single and lets a 2nd launch show the window
 AUTO = "Automatisch zoeken"
@@ -64,9 +64,11 @@ from tray import create_tray  # noqa: E402
 CONFIG_PATH = os.path.join(data_dir(), "config.json")
 RECV_DIR = os.path.join(data_dir(), "ontvangen")
 EDGES = [("rechts", "right"), ("links", "left"), ("boven", "top"), ("onder", "bottom")]
+LAYOUT_W, LAYOUT_H = 320, 174
 DEFAULTS = {"role": "server", "edge": "right", "host": "", "server_name": "", "swap": True,
             "invert_scroll": False, "hide_cursor": True, "key": "", "port": DEFAULT_PORT,
-            "auto_update": True, "notifications": True, "lock_sync": True}
+            "auto_update": True, "notifications": True, "lock_sync": True,
+            "layout": {}}
 UPDATE_EVERY_MS = 6 * 3600 * 1000
 
 
@@ -162,7 +164,9 @@ class App:
         self.thread = None
         self.events = queue.Queue()
         self.connected = False
-        self.told_connected = None  # peer name of the last "connected" notification
+        self.peers = set()   # names of the computers connected right now
+        self.told = set()    # names we sent a "connected" notification for
+        self.drag = None
         self.finder = None
         self.choice_map = {}
 
@@ -233,7 +237,7 @@ class App:
         self.server_box = s = ttk.Frame(f, padding=(0, 12, 0, 0))
         s.grid(row=row, column=0, columnspan=2, sticky="ew")
         s.columnconfigure(1, weight=1)
-        ttk.Label(s, text="De andere computer staat:").grid(row=0, column=0, sticky="w")
+        ttk.Label(s, text="Een nieuwe computer komt:").grid(row=0, column=0, sticky="w")
         self.edge = tk.StringVar(value=dict((v, k) for k, v in EDGES)[c["edge"]])
         ttk.Combobox(s, textvariable=self.edge, values=[k for k, _ in EDGES], state="readonly",
                      width=10).grid(row=0, column=1, sticky="w", padx=(8, 0))
@@ -252,6 +256,18 @@ class App:
         self.hide_cursor = tk.BooleanVar(value=c["hide_cursor"])
         ttk.Checkbutton(s, text="Muis op deze computer verbergen als je op de andere werkt",
                         variable=self.hide_cursor).grid(row=4, column=0, columnspan=2, sticky="w")
+        lay = ttk.LabelFrame(s, text="Schermindeling", padding=8)
+        lay.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self.canvas = tk.Canvas(lay, width=LAYOUT_W, height=LAYOUT_H, highlightthickness=0,
+                                bg="systemWindowBackgroundColor" if sys.platform == "darwin" else self.root.cget("bg"))
+        self.canvas.grid(row=0, column=0)
+        self.canvas.bind("<ButtonPress-1>", self._drag_start)
+        self.canvas.bind("<B1-Motion>", self._drag_move)
+        self.canvas.bind("<ButtonRelease-1>", self._drag_end)
+        ttk.Label(lay, foreground="gray", justify="left", text=(
+            "Sleep een computer naar de kant waar hij echt staat.\n"
+            "Er kunnen tot vier computers tegelijk verbonden zijn.")).grid(row=1, column=0, sticky="w")
+        self._last_drawn = None
 
         # client options
         self.client_box = cl = ttk.Frame(f, padding=(0, 12, 0, 0))
@@ -264,7 +280,7 @@ class App:
         self.found_label.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
         row += 1
 
-        ttk.Label(f, text="Wachtwoord (hetzelfde op beide computers):").grid(
+        ttk.Label(f, text="Wachtwoord (hetzelfde op alle computers):").grid(
             row=row, column=0, columnspan=2, sticky="w", pady=(12, 0))
         row += 1
         self.password = tk.StringVar()
@@ -324,7 +340,7 @@ class App:
         paste = "Cmd" if sys.platform == "darwin" else "Ctrl"
         ttk.Label(f, foreground="gray", justify="left", text=(
             "Kopieer tekst, afbeeldingen of bestanden en plak ze op de andere computer (%s+V).\n"
-            "Sneltoets Ctrl+Alt+Shift+L: direct naar het andere scherm en terug." % paste)).grid(
+            "Sneltoets Ctrl+Alt+Shift+L: langs alle schermen en terug." % paste)).grid(
             row=row, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self.inputs = [child for frame in (box, s, cl) for child in frame.winfo_children()]
         self.inputs.append(self.lock_sync_cb)
@@ -531,6 +547,10 @@ class App:
                     if self.cfg["role"] == "client" and not self.cfg["host"] and name != self.cfg["server_name"]:
                         self.cfg["server_name"] = name  # remember it, so a new IP address is no problem
                         save_config(self.cfg)
+                elif kind == "layout":
+                    self.cfg["layout"] = data
+                    save_config(self.cfg)
+                    self._draw_layout()
                 elif kind == "check_update":
                     self.check_update(data)
                 elif kind == "update_result":
@@ -554,23 +574,110 @@ class App:
                     return
         except queue.Empty:
             pass
-        connected = bool(self.engine and self.engine.connected)
-        if connected != self.connected:
-            self.connected = connected
+        engine = self.engine
+        peers = set(engine.peer_names()) if engine else set()
+        if peers != self.peers:
+            for name in sorted(peers - self.told):  # no repeat after a short hiccup
+                self.notify("Verbonden met %s." % name)
+            self.told |= peers
+            for name in self.peers - peers:
+                self.root.after(5000, self._maybe_notify_lost, name)
+            self.peers = peers
+            self.connected = bool(peers)
             self._update_tray(self.status.get())
-            if connected:
-                peer = getattr(self.engine, "peer_name", None) or "de andere computer"
-                if peer != self.told_connected:  # no repeat after a short hiccup
-                    self.notify("Verbonden met %s." % peer)
-                self.told_connected = peer
-            else:
-                self.root.after(5000, self._maybe_notify_lost)
+        self._draw_layout()
         self.root.after(100, self._poll)
 
-    def _maybe_notify_lost(self):
-        if self.engine and not self.connected and self.told_connected:
-            self.notify("Verbinding met %s kwijt. mouseshare probeert het opnieuw." % self.told_connected)
-            self.told_connected = None
+    def _maybe_notify_lost(self, name):
+        if self.engine and name not in self.peers and name in self.told:
+            self.notify("Verbinding met %s kwijt. mouseshare probeert het opnieuw." % name)
+            self.told.discard(name)
+
+    # ---- screen layout (server) ----
+    SLOTS = {"left": (6, 62, 96, 112), "right": (224, 62, 314, 112),
+             "top": (115, 6, 205, 52), "bottom": (115, 122, 205, 168)}
+
+    def _placement(self):
+        """{edge: (name, connected)}: computers connected now, then remembered ones."""
+        out = {}
+        for name, edge in sorted(self.cfg.get("layout", {}).items()):
+            if edge in self.SLOTS:
+                out.setdefault(edge, (name, False))
+        if isinstance(self.engine, Server):
+            for name, edge in self.engine.placements():
+                out[edge] = (name, True)
+        return out
+
+    def _draw_layout(self, force=False):
+        place = self._placement()
+        state = (tuple(sorted(place.items())), self.drag and self.drag[0])
+        if state == self._last_drawn and not force:
+            return
+        self._last_drawn = state
+        cv = self.canvas
+        cv.delete("all")
+        cv.create_rectangle(115, 62, 205, 112, fill="#4a7bd0", outline="")
+        cv.create_text(160, 87, text="Deze\ncomputer", fill="white", justify="center")
+        for edge, (x0, y0, x1, y1) in self.SLOTS.items():
+            who = place.get(edge)
+            if not who:
+                cv.create_rectangle(x0, y0, x1, y1, outline="#b0b0b0", dash=(3, 3))
+                cv.create_text((x0 + x1) / 2, (y0 + y1) / 2, text=dict((v, k) for k, v in EDGES)[edge],
+                               fill="#a0a0a0")
+                continue
+            name, live = who
+            cv.create_rectangle(x0, y0, x1, y1, fill="#5fae5f" if live else "#d0d0d0",
+                                outline="", tags=("peer", "edge:" + edge))
+            short = name if len(name) <= 13 else name[:12] + "…"
+            cv.create_text((x0 + x1) / 2, (y0 + y1) / 2, text=short + ("" if live else "\n(offline)"),
+                           fill="white" if live else "#606060", justify="center",
+                           font=("", 10 if live else 9), tags=("peer", "edge:" + edge))
+
+    def _slot_at(self, x, y):
+        for edge, (x0, y0, x1, y1) in self.SLOTS.items():
+            if x0 - 10 <= x <= x1 + 10 and y0 - 10 <= y <= y1 + 10:
+                return edge
+        return None
+
+    def _drag_start(self, ev):
+        edge = self._slot_at(ev.x, ev.y)
+        who = self._placement().get(edge)
+        self.drag = (who[0], edge) if who else None
+        if self.drag:
+            self.canvas.configure(cursor="fleur")
+
+    def _drag_move(self, ev):
+        if self.drag:
+            self.canvas.delete("ghost")
+            self.canvas.create_text(ev.x, ev.y, text=self.drag[0], fill="#202020", tags="ghost")
+
+    def _drag_end(self, ev):
+        self.canvas.delete("ghost")
+        self.canvas.configure(cursor="")
+        drag, self.drag = self.drag, None
+        target = self._slot_at(ev.x, ev.y)
+        if not drag or not target or target == drag[1]:
+            self._draw_layout(force=True)
+            return
+        self.move_computer(drag[0], target)
+
+    def move_computer(self, name, edge):
+        if isinstance(self.engine, Server):
+            self.engine.set_edge(name, edge)  # saved through the "layout" event
+            self._draw_layout(force=True)
+            return
+        layout = dict(self.cfg.get("layout", {}))
+        old = layout.get(name)
+        for other, e in list(layout.items()):
+            if other != name and e == edge:
+                if old:
+                    layout[other] = old
+                else:
+                    del layout[other]
+        layout[name] = edge
+        self.cfg["layout"] = layout
+        save_config(self.cfg)
+        self._draw_layout(force=True)
 
     def _show_log(self, text):
         self.status.set(text)
@@ -635,7 +742,7 @@ class App:
             self.pw_hint.configure(text="opgeslagen; leeg laten = zo houden")
         if not c["key"]:
             self.show()
-            messagebox.showwarning(APP_NAME, "Vul een wachtwoord in (hetzelfde op beide computers).")
+            messagebox.showwarning(APP_NAME, "Vul een wachtwoord in (hetzelfde op alle computers).")
             return
         save_config(c)
 
@@ -649,7 +756,8 @@ class App:
             self.plat.hide_cursor = c["hide_cursor"]
             self.engine = Server(self.plat, c["edge"], key, c["port"], swap=c["swap"],
                                  invert_scroll=c["invert_scroll"], log=self.log, recv_dir=RECV_DIR,
-                                 lock_sync=c["lock_sync"])
+                                 lock_sync=c["lock_sync"], layout=c["layout"],
+                                 on_layout=lambda lay: self.events.put(("layout", lay)))
         else:
             if self.finder is None and not c["host"]:
                 self.finder = Finder()

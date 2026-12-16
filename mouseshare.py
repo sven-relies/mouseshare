@@ -28,6 +28,8 @@ from net import DEFAULT_PORT, AuthError, Channel, client_handshake, derive_key, 
 
 OS_NAMES = {"mac": "Mac", "windows": "Windows"}
 HOTKEY_GROUPS = ({"lctrl", "rctrl"}, {"lalt", "ralt"}, {"lshift", "rshift"})
+EDGE_ORDER = ("left", "right", "top", "bottom")
+EDGE_NAMES = {"left": "links", "right": "rechts", "top": "boven", "bottom": "onder"}
 
 
 def load_platform():
@@ -63,30 +65,50 @@ def local_ip():
 # Server
 # --------------------------------------------------------------------------
 
+class Peer:
+    """One connected computer that this server controls."""
+
+    def __init__(self, name, ip, os_name, chan, link, bounds, keymap, edge, clip):
+        self.name, self.ip, self.os = name, ip, os_name
+        self.chan, self.link, self.cb = chan, link, bounds
+        self.keymap = keymap
+        self.edge = edge
+        self.clip = clip  # per computer: each gets the clipboard when you go there
+
+    @property
+    def key(self):
+        return (self.name, self.ip)
+
+
 class Server:
+    """The computer with the mouse. Up to four others connect, one per screen edge.
+
+    layout: {computer name: edge} from the settings. Computers not in it get the
+    default edge if it is free, otherwise the first free edge. on_layout(name,
+    edge) is called when a computer gets an edge, so the app can remember it.
+    """
+
     def __init__(self, plat, edge, key, port, swap=True, invert_scroll=False, log=print,
-                 recv_dir=None, discoverable=True, lock_sync=True):
+                 recv_dir=None, discoverable=True, lock_sync=True, layout=None, on_layout=None):
         self.p = plat
         self.log = log
         self._stop = threading.Event()
-        self.edge = edge
+        self.edge = edge  # default edge for a computer without a place yet
+        self.layout = dict(layout or {})
+        self.on_layout = on_layout
         self.key = key
         self.port = port
         self.swap = swap
         self.invert_scroll = invert_scroll
         self.discoverable = discoverable
+        self.recv_dir = recv_dir or default_recv_dir()
         self.lock = threading.RLock()
         self.sb = plat.screen_bounds()
-        self.clip = ClipSync(plat, recv_dir or default_recv_dir(), log)
         self.lock_sync = lock_sync
         self.session = None
 
-        self.chan = None
-        self.link = None
-        self.cb = None          # client screen bounds
-        self.keymap = {}
-
-        self.remote = False
+        self.peers = {}         # (name, ip) -> Peer
+        self.active = None      # the Peer we are working on, or None when local
         self.vx = self.vy = 0.0
         self.held = set()            # every key held right now (for the hotkey)
         self.local_keys = set()      # pressed while local: their release stays local
@@ -104,7 +126,7 @@ class Server:
         except OSError:
             srv.close()
             raise RuntimeError("Poort %d is al in gebruik (draait mouseshare al?)." % self.port)
-        srv.listen(2)
+        srv.listen(8)
         srv.settimeout(0.5)  # lets stop() and Ctrl+C through
         try:
             self.p.start_capture(self)
@@ -114,7 +136,7 @@ class Server:
         beacon = Beacon(self.port, self.p.name) if self.discoverable else None
         self.session = SessionSync(self.p, self.log, self.lock_sync, on_local_change=self._on_local_lock)
         try:
-            self.log("Actief op %s. Wacht op de andere computer..." % local_ip())
+            self.log("Actief op %s. Wacht op de andere computers..." % local_ip())
             while not self._stop.is_set():
                 try:
                     conn, addr = srv.accept()
@@ -128,8 +150,8 @@ class Server:
             self.session.stop()
             srv.close()
             with self.lock:
-                if self.chan:
-                    self._drop_locked()
+                for peer in list(self.peers.values()):
+                    self._drop_locked(peer)
             self.p.stop_capture()
 
     def stop(self):
@@ -137,7 +159,43 @@ class Server:
 
     @property
     def connected(self):
-        return self.chan is not None
+        return bool(self.peers)
+
+    @property
+    def remote(self):
+        return self.active is not None
+
+    def peer_names(self):
+        with self.lock:
+            return sorted(p.name for p in self.peers.values())
+
+    def placements(self):
+        """[(name, edge)] of the connected computers."""
+        with self.lock:
+            return sorted((p.name, p.edge) for p in self.peers.values())
+
+    def _free_edge(self, wanted, exclude=None):
+        used = {p.edge for p in self.peers.values() if p is not exclude}
+        for e in [wanted, self.edge] + list(EDGE_ORDER):
+            if e in EDGE_ORDER and e not in used:
+                return e
+        return None
+
+    def set_edge(self, name, edge):
+        """Moves a computer to another edge; one already there swaps places."""
+        with self.lock:
+            self.layout[name] = edge
+            mine = [p for p in self.peers.values() if p.name == name]
+            for peer in mine:
+                if peer.edge == edge:
+                    continue
+                for other in self.peers.values():
+                    if other is not peer and other.edge == edge:
+                        other.edge = peer.edge
+                        self.layout[other.name] = other.edge
+                peer.edge = edge
+        if self.on_layout:
+            self.on_layout(dict(self.layout))
 
     def _serve(self, conn, addr):
         conn.settimeout(10)
@@ -150,73 +208,83 @@ class Server:
             chan.close()
             return
         conn.settimeout(linkmod.RECV_TIMEOUT)
+        name = info.get("name") or addr[0]
+        swap = self.swap and info.get("os") != self.p.name
         with self.lock:
             if self._stop.is_set():
                 chan.close()
                 return
-            if self.chan:
-                self._drop_locked()
-            self.chan, self.cb = chan, bounds
-            self.link = Link(chan)
-            self.session.attach(self.link)
-            swap = self.swap and info.get("os") != self.p.name
-            self.keymap = CMD_CTRL_SWAP if swap else {}
-            self.peer_name = info.get("name") or addr[0]
-        self.log("Verbonden met %s (%s)%s." % (
-            info.get("name") or addr[0], OS_NAMES.get(info.get("os"), "?"),
+            old = self.peers.get((name, addr[0]))
+            if old:  # the same computer reconnecting: the old connection is dead
+                self._drop_locked(old)
+            edge = self._free_edge(self.layout.get(name, self.edge))
+            if edge is None:
+                self.log("%s geweigerd: er zijn al vier computers verbonden." % name)
+                chan.close()
+                return
+            peer = Peer(name, addr[0], info.get("os"), chan, Link(chan), bounds,
+                        CMD_CTRL_SWAP if swap else {}, edge,
+                        ClipSync(self.p, self.recv_dir, self.log))
+            self.peers[peer.key] = peer
+            self.session.attach(peer.link)
+            changed = self.layout.get(name) != edge
+            self.layout[name] = edge
+        if changed and self.on_layout:
+            self.on_layout(dict(self.layout))
+        self.log("Verbonden met %s (%s, %s)%s." % (
+            name, OS_NAMES.get(info.get("os"), "?"), EDGE_NAMES[edge],
             ", Cmd en Ctrl omgewisseld" if swap else ""))
         try:
             while True:
                 msg = chan.recv()
-                if not self.session.handle(msg):
-                    self.clip.handle(msg)  # heartbeats and unknown messages are ignored
+                if not self.session.handle(msg, source=peer.link):
+                    peer.clip.handle(msg)  # heartbeats and unknown messages are ignored
         except Exception as e:
-            if not self._stop.is_set() and self.chan is chan:
+            if not self._stop.is_set() and self.peers.get(peer.key) is peer:
                 print("verbinding verbroken: %r" % e)
-                self.log("Verbinding met %s verbroken. Wacht op de andere computer..."
-                         % (info.get("name") or addr[0]))
+                self.log("Verbinding met %s verbroken. Wacht tot die terug is..." % name)
         finally:
-            self.clip.abort()
+            peer.clip.abort()
             with self.lock:
-                if self.chan is chan:
-                    self._drop_locked()
+                if self.peers.get(peer.key) is peer:
+                    self._drop_locked(peer)
 
-    def _drop_locked(self):
-        if self.remote:
+    def _drop_locked(self, peer):
+        if self.active is peer:
             self._leave_locked(*self._server_center(), notify=False)
         if self.session:
-            self.session.detach(self.link)
-        self.link.close()
-        self.chan.close()
-        self.chan = self.link = None
+            self.session.detach(peer.link)
+        peer.link.close()
+        peer.chan.close()
+        if self.peers.get(peer.key) is peer:
+            del self.peers[peer.key]
 
     def _on_local_lock(self, locked):
-        # Locked while working on the other computer: give the mouse back, so
+        # Locked while working on another computer: give the mouse back, so
         # you can log in here.
         if locked:
             with self.lock:
-                if self.remote:
+                if self.active:
                     self._leave_locked(*self._server_center())
 
     def _send(self, msg):
-        if self.link:
-            self.link.send(msg)
+        if self.active:
+            self.active.link.send(msg)
 
     # ---- geometry ----
     def _server_center(self):
         x0, y0, x1, y1 = self.sb
         return (x0 + x1) / 2.0, (y0 + y1) / 2.0
 
-    def _at_edge(self, x, y):
+    def _at_edge(self, x, y, e):
         x0, y0, x1, y1 = self.sb
-        e = self.edge
         return ((e == "right" and x >= x1 - 1) or (e == "left" and x <= x0)
                 or (e == "bottom" and y >= y1 - 1) or (e == "top" and y <= y0))
 
-    def _entry_point(self, x, y):
+    def _entry_point(self, peer, x, y):
         sx0, sy0, sx1, sy1 = self.sb
-        cx0, cy0, cx1, cy1 = self.cb
-        e = self.edge
+        cx0, cy0, cx1, cy1 = peer.cb
+        e = peer.edge
         if e in ("left", "right"):
             cy = _map(y, sy0, sy1, cy0, cy1)
             return (cx0 if e == "right" else cx1 - 1), cy
@@ -224,10 +292,10 @@ class Server:
         return cx, (cy0 if e == "bottom" else cy1 - 1)
 
     def _exit_point(self):
-        """Where the cursor lands on the server, or None if still on the client."""
+        """Where the cursor lands on the server, or None if still on the other computer."""
         sx0, sy0, sx1, sy1 = self.sb
-        cx0, cy0, cx1, cy1 = self.cb
-        e, vx, vy = self.edge, self.vx, self.vy
+        cx0, cy0, cx1, cy1 = self.active.cb
+        e, vx, vy = self.active.edge, self.vx, self.vy
         if e == "right" and vx < cx0:
             return sx1 - 3, _map(vy, cy0, cy1, sy0, sy1)
         if e == "left" and vx > cx1 - 1:
@@ -239,37 +307,50 @@ class Server:
         return None
 
     # ---- switching ----
-    def _enter_locked(self, cx, cy):
-        self.remote = True
+    def _enter_locked(self, peer, cx, cy):
+        self.active = peer
         self.vx, self.vy = float(cx), float(cy)
         self.p.freeze_cursor()
         self._send({"t": "enter", "x": round(cx), "y": round(cy)})
-        self._send(self.clip.push)  # our clipboard goes along (runs on the sender thread)
+        self._send(peer.clip.push)  # our clipboard goes along (runs on the sender thread)
 
     def _leave_locked(self, sx, sy, notify=True):
-        self.remote = False
+        peer, self.active = self.active, None
         self.remote_buttons.clear()
         self.p.unfreeze_cursor(sx, sy)
-        if notify:
-            self._send({"t": "leave"})
+        if notify and peer:
+            peer.link.send({"t": "leave"})
+
+    def _ordered_peers(self):
+        return sorted(self.peers.values(), key=lambda p: EDGE_ORDER.index(p.edge))
 
     def _toggle_locked(self):
-        if self.remote:
+        """Hotkey: here -> each other computer in turn -> back here."""
+        order = self._ordered_peers()
+        nxt = None
+        if self.active in order:
+            i = order.index(self.active)
+            nxt = order[i + 1] if i + 1 < len(order) else None
+        elif order:
+            nxt = order[0]
+        if self.active:
             self._leave_locked(*self._server_center())
-        elif self.chan:
-            cx0, cy0, cx1, cy1 = self.cb
-            self._enter_locked((cx0 + cx1) / 2.0, (cy0 + cy1) / 2.0)
+        if nxt:
+            cx0, cy0, cx1, cy1 = nxt.cb
+            self._enter_locked(nxt, (cx0 + cx1) / 2.0, (cy0 + cy1) / 2.0)
 
     # ---- events from the capture layer; return True to swallow locally ----
     def is_remote(self):
-        return self.remote
+        return self.active is not None
 
     def on_move(self, x, y, dx, dy):
         with self.lock:
-            if not self.remote:
-                if self.chan and not self.local_buttons and self._at_edge(x, y):
-                    self._enter_locked(*self._entry_point(x, y))
-                    return True
+            if not self.active:
+                if self.peers and not self.local_buttons:
+                    for peer in self.peers.values():
+                        if self._at_edge(x, y, peer.edge):
+                            self._enter_locked(peer, *self._entry_point(peer, x, y))
+                            return True
                 return False
             self.vx += dx
             self.vy += dy
@@ -278,7 +359,7 @@ class Server:
                 if out:
                     self._leave_locked(*out)
                     return True
-            cx0, cy0, cx1, cy1 = self.cb
+            cx0, cy0, cx1, cy1 = self.active.cb
             self.vx = min(max(self.vx, cx0), cx1 - 1)
             self.vy = min(max(self.vy, cy0), cy1 - 1)
             self._send({"t": "m", "x": round(self.vx), "y": round(self.vy)})
@@ -286,7 +367,7 @@ class Server:
 
     def on_button(self, button, down):
         with self.lock:
-            if self.remote:
+            if self.active:
                 (self.remote_buttons.add if down else self.remote_buttons.discard)(button)
                 self._send({"t": "b", "b": button, "d": down})
                 return True
@@ -298,7 +379,7 @@ class Server:
 
     def on_scroll(self, dx, dy):
         with self.lock:
-            if not self.remote:
+            if not self.active:
                 return False
             if self.invert_scroll:
                 dx, dy = -dx, -dy
@@ -311,17 +392,17 @@ class Server:
             if down and name == "l" and all(self.held & g for g in HOTKEY_GROUPS):
                 self._toggle_locked()
                 return True
-            if self.remote:
+            if self.active:
                 if not down and name in self.local_keys:
                     self.local_keys.discard(name)
                     return False
                 if name is None:
                     return True
                 (self.remote_keys.add if down else self.remote_keys.discard)(name)
-                self._send({"t": "k", "k": self.keymap.get(name, name), "d": down})
+                self._send({"t": "k", "k": self.active.keymap.get(name, name), "d": down})
                 return True
             if not down and name in self.remote_keys:
-                self.remote_keys.discard(name)
+                self.remote_keys.discard(name)  # the other computer released it on "leave"
                 return True
             (self.local_keys.add if down else self.local_keys.discard)(name)
             return False
@@ -335,7 +416,7 @@ class Client:
     """host="" means: find the server on the network (prefer server_name)."""
 
     def __init__(self, plat, host, port, key, log=print, server_name=None, recv_dir=None,
-                 on_connected=None, finder=None, lock_sync=True):
+                 on_connected=None, finder=None, lock_sync=True, name=None):
         self.p = plat
         self.host = (host or "").strip()
         self.port = port
@@ -351,6 +432,11 @@ class Client:
         self._stop = threading.Event()
         self._chan = None
         self.connected = False
+        self.peer_name = None
+        self.name = name  # how the server knows us (default: this computer's name)
+
+    def peer_names(self):
+        return [self.peer_name] if self.connected and self.peer_name else []
 
     def log(self, text):
         if text != self._last_log:  # don't repeat "no connection" every retry
@@ -409,17 +495,18 @@ class Client:
                 if self._stop.is_set():
                     break
                 from discovery import computer_name
-                info = client_handshake(chan, self.key, {"os": self.p.name, "name": computer_name(),
+                info = client_handshake(chan, self.key, {"os": self.p.name,
+                                                         "name": self.name or computer_name(),
                                                          "bounds": self.p.screen_bounds()})
                 sock.settimeout(linkmod.RECV_TIMEOUT)
                 link = Link(chan)
                 self.session.attach(link)
+                self.peer_name = name
                 self.connected = True
                 self.log("Verbonden met %s (%s). Beweeg de muis over de rand van dat scherm."
                          % (name, OS_NAMES.get(info.get("os"), "?")))
                 if self.on_connected:
                     self.on_connected(name, ip)
-                self.peer_name = name
                 while True:
                     msg = chan.recv()
                     t = msg.get("t")

@@ -108,9 +108,9 @@ class FakePlat:
         self.wake_calls += 1
 
 
-def sent(srv):
+def sent(srv, name="other"):
     """Messages the server queued (we don't run a real Link in the switching tests)."""
-    return srv.link.msgs
+    return srv.peers[(name, "1.2.3.4")].link.msgs
 
 
 class RecordingLink:
@@ -125,12 +125,18 @@ class RecordingLink:
         pass
 
 
+def add_peer(srv, name="other", edge=None, bounds=(0, 0, 1920, 1080)):
+    """Pretends a computer is connected (no network)."""
+    edge = edge or srv._free_edge(srv.layout.get(name, srv.edge))
+    peer = mouseshare.Peer(name, "1.2.3.4", "windows", None, RecordingLink(), list(bounds),
+                           keymap.CMD_CTRL_SWAP, edge, linkmod.ClipSync(srv.p, srv.recv_dir, print))
+    srv.peers[peer.key] = peer
+    return peer
+
+
 def make_server(edge="right"):
     srv = Server(FakePlat(), edge, b"k" * 32, 0, recv_dir=tempfile.mkdtemp())
-    srv.chan = object()  # pretend a client is connected
-    srv.link = RecordingLink()
-    srv.cb = [0, 0, 1920, 1080]
-    srv.keymap = keymap.CMD_CTRL_SWAP
+    add_peer(srv)
     return srv
 
 class Handshake(unittest.TestCase):
@@ -233,6 +239,67 @@ class Switching(unittest.TestCase):
             for _ in range(3):
                 s.on_move(x, y, back[0], back[1])
             self.assertFalse(s.remote, edge)
+
+
+class MoreComputers(unittest.TestCase):
+    """The setup from real life: Mac left of the pc, laptop right of it."""
+
+    def make(self):
+        s = Server(FakePlat("windows", (0, 0, 1440, 900)), "left", b"k" * 32, 0,
+                   recv_dir=tempfile.mkdtemp())
+        mac = add_peer(s, "mac")        # gets the default edge: left
+        laptop = add_peer(s, "laptop")  # left is taken: the first free edge
+        return s, mac, laptop
+
+    def test_each_gets_its_own_edge(self):
+        s, mac, laptop = self.make()
+        self.assertEqual((mac.edge, laptop.edge), ("left", "right"))
+
+    def test_left_goes_to_mac_right_to_laptop(self):
+        s, mac, laptop = self.make()
+        self.assertTrue(s.on_move(0, 450, -5, 0))
+        self.assertIs(s.active, mac)
+        self.assertEqual(sent(s, "mac")[0]["t"], "enter")
+        for _ in range(3):
+            s.on_move(0, 0, 1, 0)  # back over the mac's right edge
+        self.assertIsNone(s.active)
+        self.assertTrue(s.on_move(1439, 450, 5, 0))
+        self.assertIs(s.active, laptop)
+        s.on_key("a", True)
+        self.assertEqual(sent(s, "laptop")[-1], {"t": "k", "k": "a", "d": True})
+        self.assertNotIn({"t": "k", "k": "a", "d": True}, sent(s, "mac"))
+
+    def test_remembered_place_wins(self):
+        s = Server(FakePlat(), "right", b"k" * 32, 0, recv_dir=tempfile.mkdtemp(),
+                   layout={"laptop": "top"})
+        self.assertEqual(add_peer(s, "laptop").edge, "top")
+        self.assertEqual(add_peer(s, "mac").edge, "right")
+
+    def test_set_edge_swaps(self):
+        s, mac, laptop = self.make()
+        saved = []
+        s.on_layout = saved.append
+        s.set_edge("mac", "right")
+        self.assertEqual((mac.edge, laptop.edge), ("right", "left"))
+        self.assertEqual(saved[-1], {"mac": "right", "laptop": "left"})
+
+    def test_hotkey_cycles_through_all(self):
+        s, mac, laptop = self.make()
+        seen = []
+        for _ in range(3):
+            for k in ("lctrl", "lalt", "lshift"):
+                s.on_key(k, True)
+            s.on_key("l", True)
+            seen.append(s.active)
+            for k in ("l", "lctrl", "lalt", "lshift"):
+                s.on_key(k, False)
+        self.assertEqual(seen, [mac, laptop, None])
+
+    def test_fifth_has_no_room(self):
+        s, _, _ = self.make()
+        add_peer(s, "c")
+        add_peer(s, "d")
+        self.assertIsNone(s._free_edge("left"))
 
 
 class Live(unittest.TestCase):
@@ -349,6 +416,28 @@ class Live(unittest.TestCase):
         self.sp.locked = False             # unlock the server
         self.wait(lambda: self.cp.wake_calls == 1)
         self.assertTrue(self.cp.locked)    # the other side still needs its own password
+
+    def test_second_computer_both_stay_connected(self):
+        # Regression: a second computer used to kick out the first, and the two
+        # then kept kicking each other out.
+        lp = FakePlat("mac", (0, 0, 1280, 800))
+        cli2 = Client(lp, "127.0.0.1", Live.PORT, self.key, log=lambda m: None,
+                      recv_dir=tempfile.mkdtemp(), name="laptop")
+        threading.Thread(target=cli2.run, daemon=True).start()
+        self.addCleanup(cli2.stop)
+        self.wait(lambda: len(self.srv.peers) == 2 and cli2.connected)
+        time.sleep(3 * linkmod.RECV_TIMEOUT)
+        self.assertTrue(self.cli.connected and cli2.connected)
+        self.assertEqual(len(self.srv.peers), 2)
+        edges = {p.name: p.edge for p in self.srv.peers.values()}
+        self.assertEqual(edges["laptop"], "left")  # "right" was taken by the first
+        self.srv.on_move(0, 400, -5, 0)
+        self.srv.on_key("b", True)
+        self.wait(lambda: ("key", "b", True) in lp.inj.log)
+        self.assertNotIn(("key", "b", True), self.cp.inj.log)
+        # a lock on one computer reaches the other through the server
+        lp.locked = True
+        self.wait(lambda: self.cp.lock_calls == 1 and self.sp.lock_calls == 1)
 
     def test_rejects_path_escape(self):
         with self.assertRaises(ValueError):
