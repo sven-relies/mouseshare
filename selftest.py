@@ -432,7 +432,18 @@ class Live(unittest.TestCase):
         self.assertEqual(self.sp.lock_calls, 0)
         self.cp.locked = False
         time.sleep(0.2)
-        for k in ("lwin", "l"):               # Win+L typed on the client
+        # clicking or typing on its lock screen to get the PIN field is no lock of yours
+        self.srv.on_button("left", True)
+        self.srv.on_button("left", False)
+        for k in ("space", "1", "2"):
+            self.srv.on_key(k, True)
+            self.srv.on_key(k, False)
+        self.cp.locked = True
+        time.sleep(0.4)
+        self.assertEqual(self.sp.lock_calls, 0)
+        self.cp.locked = False
+        time.sleep(0.2)
+        for k in ("lcmd", "l"):               # Win+L typed on the client
             self.srv.on_key(k, True)
         self.cp.locked = True
         self.wait(lambda: self.sp.lock_calls == 1)
@@ -455,7 +466,9 @@ class Live(unittest.TestCase):
         self.srv.on_key("b", True)
         self.wait(lambda: ("key", "b", True) in lp.inj.log)
         self.assertNotIn(("key", "b", True), self.cp.inj.log)
-        # a lock on one computer reaches the other through the server
+        # a lock on one computer (Ctrl+Cmd+Q on the laptop) reaches the other through the server
+        for k in ("lctrl", "lcmd", "q"):
+            self.srv.on_key(k, True)
         lp.locked = True
         self.wait(lambda: self.cp.lock_calls == 1 and self.sp.lock_calls == 1)
 

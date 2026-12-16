@@ -29,10 +29,12 @@ from net import DEFAULT_PORT, AuthError, Channel, client_handshake, derive_key, 
 
 OS_NAMES = {"mac": "Mac", "windows": "Windows"}
 HOTKEY_GROUPS = ({"lctrl", "rctrl"}, {"lalt", "ralt"}, {"lshift", "rshift"})
-# A lock reported by another computer is shared only if you typed on it this
-# recently (Win+L, Ctrl+Cmd+Q). Locks that happen by themselves (idle timeout,
-# lid closed, or noticed only when you move the mouse there) stay on that computer.
+# A lock reported by another computer is shared only if you pressed a shortcut
+# on it this recently (Win+L, Ctrl+Cmd+Q: a key with Win/Cmd/Ctrl/Alt held).
+# Locks that happen by themselves stay on that computer: idle timeout, lid
+# closed, or a lock noticed only when you click or type on its lock screen.
 LOCK_KEY_WINDOW = 5.0
+SHORTCUT_MODS = {"lctrl", "rctrl", "lalt", "ralt", "lcmd", "rcmd"}
 EDGE_ORDER = ("left", "right", "top", "bottom")
 EDGE_NAMES = {"left": "links", "right": "rechts", "top": "boven", "bottom": "onder"}
 
@@ -413,8 +415,8 @@ class Server:
                 if name is None:
                     return True
                 (self.remote_keys.add if down else self.remote_keys.discard)(name)
-                if down:
-                    self.active.last_key = time.time()
+                if down and name not in SHORTCUT_MODS and self.remote_keys & SHORTCUT_MODS:
+                    self.active.last_key = time.time()  # a shortcut, like Win+L
                 self._send({"t": "k", "k": self.active.keymap.get(name, name), "d": down})
                 return True
             if not down and name in self.remote_keys:
