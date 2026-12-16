@@ -1,103 +1,111 @@
 # mouseshare
 
-Eén muis en toetsenbord voor je Mac én je Windows-pc. Beweeg de muis over de rand
-van het scherm en hij gaat verder op de andere computer; het toetsenbord gaat mee.
+**One mouse and keyboard for all your computers.** Move the mouse over the edge of
+your screen and it continues on the next computer, keyboard included. Copy on one,
+paste on the other. Mac, Windows and Linux; free and open source.
 
-## Installeren
+*Nederlands: zie [hieronder](#nederlands).*
 
-**Mac**: open `mouseshare-<versie>-mac.dmg` en sleep **mouseshare** naar **Programma's**.
-Bij de eerste keer Start vraagt macOS om toestemming: zet mouseshare aan bij
-*Systeeminstellingen > Privacy en beveiliging > Toegankelijkheid* (en
-*Invoermonitoring* als de muis aan de Mac zit). Sluit mouseshare daarna af en open
-het opnieuw.
+## Features
 
-**Windows**: start `mouseshare-<versie>-windows-setup.exe` en klik door de installatie.
-De installer zet mouseshare in het Startmenu en regelt de Windows Firewall.
+- Up to **four computers** around one mouse and keyboard, each on its own side; drag
+  them into place in the *Screen layout*
+- Computers with **several monitors**, also when they don't line up
+- **Copy and paste** between computers: text, images, files and folders (up to 500 MB)
+- **Cmd ↔ Ctrl** swapped between Mac and Windows/Linux, so Cmd+C on the Mac is Ctrl+C on the PC
+- Media keys, scrolling, dragging, all mouse buttons
+- **Lock together**: lock one computer with a shortcut (Win+L, Ctrl+Cmd+Q) and the others lock too
+- The computers **find each other** on the network; no IP addresses needed
+- Encrypted with your password; nothing leaves your network
+- Windows: optionally also controls **administrator windows** (Task Manager, installers)
+- Menu bar / tray icon, notifications, start at login, **automatic updates**
+- English and Dutch
 
-> Omdat de apps niet bij Apple/Microsoft geregistreerd zijn, waarschuwt je computer
-> de eerste keer.
-> - **Mac** ("mouseshare.app niet geopend"): klik *Gereed*, ga naar *Systeeminstellingen >
->   Privacy en beveiliging*, scrol naar beneden en klik bij mouseshare op *Toch openen*.
-> - **Windows** (SmartScreen): *Meer informatie* > *Toch uitvoeren*.
+## Install
 
-## Gebruiken
+Download the installer for each computer from the
+[latest release](../../releases/latest).
 
-1. Open mouseshare op **beide** computers.
-2. Op de computer **met** muis en toetsenbord: kies *"heeft de muis en het toetsenbord"*
-   en waar de andere computer staat (links/rechts/boven/onder).
-3. Op de andere computer: kies *"wordt bestuurd"*. Laat *Automatisch zoeken* staan:
-   mouseshare vindt de computer met de muis zelf op je netwerk. (Lukt dat niet, typ
-   dan het IP-adres dat de eerste computer laat zien.)
-4. Vul op beide hetzelfde wachtwoord in en klik **Start**.
+| | |
+|---|---|
+| **Mac** (Apple Silicon) | Open the `.dmg` and drag mouseshare to Applications. If macOS says it *cannot be opened*: *System Settings → Privacy & Security → Open Anyway*. mouseshare tells you which permission it needs next. |
+| **Windows** 10/11 | Run the `-windows-setup.exe`. If SmartScreen warns: *More info → Run anyway*. |
+| **Linux** (X11) | `sudo apt install ./mouseshare-<version>-linux-amd64.deb`. On Ubuntu, choose *Ubuntu on Xorg* at the login screen. |
 
-Vink *Automatisch starten bij inloggen* aan, dan hoef je dit nooit meer te doen.
-Sluit je het venster, dan blijft mouseshare werken vanuit de **menubalk** (Mac) of het
-**systeemvak** (Windows, rechtsonder bij de klok). Daar vind je ook Start/Stop en Afsluiten.
-Het icoon is gekleurd als de computers verbonden zijn.
+The warnings appear because the apps are not registered with Apple or Microsoft.
 
-Wat het kan:
-- Muis, klikken, slepen, scrollen en toetsenbord met sneltoetsen. Cmd en Ctrl worden
-  omgewisseld tussen Mac en Windows (Cmd+C op de Mac = Ctrl+C op Windows)
-- **Kopiëren en plakken tussen de computers**: tekst, afbeeldingen, bestanden én mappen (tot 500 MB).
-  Kopieer op de ene computer, ga met de muis naar de andere en plak.
-- De muis op je hoofdcomputer verdwijnt zolang je op de andere werkt
-- **Tot vier computers** aan één muis, elk aan een eigen kant (sleep ze op hun plek bij *Schermindeling*)
-- De computers vinden elkaar automatisch, ook als het IP-adres verandert
-- Alles is versleuteld met je wachtwoord
-- **Ctrl+Alt+Shift+L** springt direct naar het andere scherm en terug
-- **Updates**: mouseshare meldt zelf als er een nieuwe versie is en werkt zichzelf bij
-- Mediatoetsen (volume, afspelen/pauzeren, volgende) werken op de andere computer
-- Samen vergrendelen en wakker worden (uit te zetten)
-- Meldingen bij verbinden, verbinding kwijt en updates
-  (of kies *Zoeken naar updates…* in het menu). Werk altijd beide computers bij.
+## Use
 
-## Installers bouwen
+1. Start mouseshare on every computer. The first time, it asks whether the mouse
+   and keyboard are connected to that computer.
+2. Choose the same password on all of them and press **Start**.
+3. On the computer with the mouse, check the *Screen layout* and drag each computer
+   to the side where it really is.
 
-**Mac** (maakt `dist/mouseshare-<versie>-mac.dmg`):
+**Ctrl+Alt+Shift+L** jumps through all screens and back. Closing the window keeps
+mouseshare running in the menu bar (Mac) or the system tray (Windows).
+
+## Limitations
+
+- Use the same keyboard layout on all computers for predictable keys.
+- macOS blocks typing into password fields from other programs ("Secure Input").
+- Linux: X11 sessions only. Wayland does not allow controlling other programs' input.
+- Trackpad gestures (swipe, pinch) are not passed on; scrolling is.
+- The login screen, the lock screen and UAC prompts cannot be controlled remotely.
+
+## Security
+
+Computers prove they know the password (PBKDF2-SHA256, then an HMAC challenge), and
+every message is encrypted and authenticated with keys derived from it. The protocol
+is small and readable in [`net.py`](net.py), but it is home-made and has not been
+audited: use mouseshare on networks you trust, with a password you don't use elsewhere.
+
+## Build
+
 ```sh
-brew install python@3.13 python-tk@3.13   # eenmalig
-./build_mac.sh
+./build_mac.sh          # Mac:     dist/mouseshare-<version>-mac.dmg   (brew install python@3.13 python-tk@3.13)
+build_windows.bat       # Windows: dist\mouseshare-<version>-windows-setup.exe
+./build_linux.sh        # Linux:   dist/mouseshare-<version>-linux-amd64.deb
+python selftest.py      # tests
 ```
 
-**Windows** (maakt `dist\mouseshare-<versie>-windows-setup.exe`): installeer Python 3
-van python.org (vink *Add to PATH* aan), kopieer deze map naar de pc en dubbelklik
-`build_windows.bat`. Inno Setup wordt automatisch geïnstalleerd.
+GitHub Actions builds all three and publishes a release for every `v*` tag
+([`.github/workflows/build.yml`](.github/workflows/build.yml)). Optional secrets:
+`MAC_SIGN_P12` / `MAC_SIGN_PASSWORD` (a fixed signing certificate, so macOS keeps its
+permissions across updates) and `UPDATE_TOKEN` (only needed while the repository is private).
 
-**Beide automatisch via GitHub**: zet deze map in een GitHub-repository en start de
-workflow *build* (tabblad Actions). De installers staan daarna bij de run onder
-*Artifacts*.
+| File | What it does |
+|---|---|
+| `app.py` | the app: window, tray, settings |
+| `mouseshare.py` | the engine; also a command-line tool (`python mouseshare.py server` / `client`) |
+| `geometry.py` | screen edges with several computers and monitors |
+| `plat_mac.py`, `plat_win.py`, `plat_linux.py` | mouse, keyboard, clipboard per system |
+| `net.py`, `link.py` | encrypted connection, priorities, clipboard and file transfer |
+| `discovery.py` | finding each other on the network |
+| `session.py` | locking and waking together |
+| `elevate.py` | Windows: running with administrator rights without a prompt |
+| `i18n.py` | translations (the Dutch text is the key) |
+| `updater.py` | updates from GitHub Releases |
 
-**Nieuwe versie uitbrengen**: pas `VERSION` aan in `app.py`, zet wat er nieuw is in
-`release-notes/v<versie>.md`, en push een tag `v<versie>`. GitHub bouwt dan beide
-installers en maakt de release; de apps melden hem vanzelf.
+## License
 
-**Geheimen in GitHub** (*Settings > Secrets and variables > Actions*):
-- `UPDATE_TOKEN`: een *fine-grained* GitHub-token met alleen leesrechten
-  (*Contents: Read-only*) op deze repository. Zonder dit token heeft de app geen
-  update-functie. Verloopt het token, maak dan een nieuw en bouw een nieuwe versie.
-- `MAC_SIGN_P12` + `MAC_SIGN_PASSWORD`: een vast (zelfgemaakt) ondertekeningscertificaat,
-  zodat macOS de toestemmingen onthoudt na een update. Zonder: na elke update opnieuw
-  toestemming geven op de Mac.
+[MIT](LICENSE)
 
-## Bekende beperkingen
-- Gebruik op beide computers dezelfde toetsenbordindeling.
-- Op Windows krijgen vensters die als administrator draaien (bijv. Taakbeheer) geen
-  invoer van mouseshare.
-- macOS blokkeert het toetsenbord in wachtwoordvelden ("Secure Input").
-- Na het opnieuw bouwen van de Mac-app moet je de toestemmingen opnieuw geven.
-- De Mac-app is gebouwd voor Apple Silicon (M1 en nieuwer).
-- Trackpad-gebaren (vegen, knijpen) gaan niet mee; scrollen wel.
+---
 
-## Voor ontwikkelaars
-- `app.py`: de app met venster (dit zit in de installers)
-- `mouseshare.py`: de engine, ook als opdrachtregel-tool te gebruiken
-  (`python mouseshare.py server --edge right` / `client --server <ip>`)
-- `plat_mac.py` / `plat_win.py`: muis en toetsenbord per besturingssysteem
-- `net.py`: verbinding, wachtwoord en versleuteling
-- `link.py`: verzenden met voorrang voor de muis, hartslag, klembord en bestanden
-- `discovery.py`: elkaar automatisch vinden op het netwerk
-- `tray.py`: icoon in de menubalk / het systeemvak
-- `updater.py`: nieuwe versies zoeken, downloaden en installeren
-- `session.py`: samen vergrendelen en wakker worden
-- `imagefmt.py`: afbeeldingen omzetten tussen PNG en het Windows-formaat
-- Tests: `python selftest.py`
+## Nederlands
+
+**Eén muis en toetsenbord voor al je computers.** Beweeg de muis over de rand van het
+scherm en hij gaat verder op de volgende computer, met het toetsenbord erbij. Kopieer op
+de ene, plak op de andere. Mac, Windows en Linux; gratis en open source.
+
+**Installeren:** download per computer het installatiebestand uit de
+[nieuwste release](../../releases/latest). Op de Mac: open de `.dmg` en sleep mouseshare
+naar Programma's (zegt macOS *niet geopend*: *Systeeminstellingen → Privacy en
+beveiliging → Toch openen*). Op Windows: start de setup (SmartScreen: *Meer informatie →
+Toch uitvoeren*). Op Linux: `sudo apt install ./mouseshare-<versie>-linux-amd64.deb` en
+kies *Ubuntu on Xorg* bij het inloggen.
+
+**Gebruiken:** start mouseshare op elke computer, kies overal hetzelfde wachtwoord en
+druk op **Start**. Sleep op de computer met de muis elke computer bij *Schermindeling*
+naar de kant waar hij echt staat. **Ctrl+Alt+Shift+L** springt langs alle schermen.

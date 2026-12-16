@@ -868,7 +868,7 @@ class App:
 
     # ------------------------------------------------------------ screen layout (server)
     def _slots(self):
-        w, h, bw, bh, gap = LAYOUT_W, LAYOUT_H, 128, 64, 14
+        w, h, bw, bh, gap = LAYOUT_W, LAYOUT_H, 140, 64, 12
         cx, cy = w / 2, h / 2
         return {
             "left": (cx - bw * 1.5 - gap, cy - bh / 2, cx - bw / 2 - gap, cy + bh / 2),
@@ -897,10 +897,10 @@ class App:
         cv.create_polygon(pts, smooth=True, fill=fill, outline=outline, width=1.5, dash=dash, tags=tags)
         mx, my = (x0 + x1) / 2, (y0 + y1) / 2
         if sub:
-            cv.create_text(mx, my - 8, text=text, fill=fg, font=("", 12, "bold"), tags=tags)
-            cv.create_text(mx, my + 10, text=sub, fill=fg, font=("", 10), tags=tags)
+            cv.create_text(mx, my - 8, text=text, fill=fg, font=("", 11, "bold"), tags=tags)
+            cv.create_text(mx, my + 10, text=sub, fill=fg, font=("", 9), tags=tags)
         else:
-            cv.create_text(mx, my, text=text, fill=fg, font=("", 12, "bold" if not dash else ""), tags=tags)
+            cv.create_text(mx, my, text=text, fill=fg, font=("", 11, "bold" if not dash else ""), tags=tags)
 
     def _draw_layout(self, force=False):
         place = self._placement()
