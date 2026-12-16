@@ -17,11 +17,14 @@ ASKED_TIMEOUT = 60.0  # a lock we were asked for that never showed up is forgott
 
 
 class SessionSync:
-    def __init__(self, plat, log, enabled=True, on_local_change=None):
+    def __init__(self, plat, log, enabled=True, on_local_change=None, share_lock=None):
         self.p = plat
         self.log = log
         self.enabled = enabled
         self.on_local_change = on_local_change
+        # share_lock() -> False: this lock stays here (the server says you were
+        # working on another computer, so it was not you who locked this one)
+        self.share_lock = share_lock
         self.links = []
         # Locked because another computer asked: that lock must never be sent
         # back, however long the screen takes to report it. Cleared on unlock.
@@ -63,11 +66,12 @@ class SessionSync:
             was = locked
             if not locked:
                 self._asked_at = None
+            share = not (locked and self.share_lock and not self.share_lock())
             if self.on_local_change:
                 self.on_local_change(locked)
             if not self.enabled:
                 continue
-            if locked and not asked:
+            if locked and not asked and share:
                 self._send({"t": "lock"})
             elif not locked:
                 self._send({"t": "wake"})

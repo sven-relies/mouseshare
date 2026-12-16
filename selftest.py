@@ -407,15 +407,35 @@ class Live(unittest.TestCase):
         self.assertEqual(self.sp.text, "cel A1")
 
     def test_lock_and_wake_together(self):
-        self.srv.on_move(1439, 450, 5, 0)  # working on the client
         self.sp.locked = True              # lock the server (Win+L)
         self.wait(lambda: self.cp.lock_calls == 1)
-        self.assertFalse(self.srv.remote)  # mouse given back to the server's login screen
         time.sleep(0.4)
         self.assertEqual(self.sp.lock_calls, 0)  # the client's lock is not echoed back
         self.sp.locked = False             # unlock the server
         self.wait(lambda: self.cp.wake_calls == 1)
         self.assertTrue(self.cp.locked)    # the other side still needs its own password
+
+    def test_server_lock_while_working_elsewhere_stays(self):
+        # e.g. the pc locks by itself while you work on the other computer
+        self.srv.on_move(1439, 450, 5, 0)
+        self.sp.locked = True
+        self.wait(lambda: not self.srv.remote)  # mouse given back to the server's login screen
+        time.sleep(0.4)
+        self.assertEqual(self.cp.lock_calls, 0)
+
+    def test_client_lock_needs_typing_there(self):
+        # Regression: a laptop that locked by itself (and said so when the mouse
+        # arrived) locked every other computer too.
+        self.srv.on_move(1439, 450, 5, 0)   # mouse arrives on the locked client
+        self.cp.locked = True
+        time.sleep(0.4)
+        self.assertEqual(self.sp.lock_calls, 0)
+        self.cp.locked = False
+        time.sleep(0.2)
+        for k in ("lwin", "l"):               # Win+L typed on the client
+            self.srv.on_key(k, True)
+        self.cp.locked = True
+        self.wait(lambda: self.sp.lock_calls == 1)
 
     def test_second_computer_both_stay_connected(self):
         # Regression: a second computer used to kick out the first, and the two

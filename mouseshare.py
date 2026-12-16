@@ -18,6 +18,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 
 import link as linkmod
 from discovery import Beacon, Finder
@@ -28,6 +29,10 @@ from net import DEFAULT_PORT, AuthError, Channel, client_handshake, derive_key, 
 
 OS_NAMES = {"mac": "Mac", "windows": "Windows"}
 HOTKEY_GROUPS = ({"lctrl", "rctrl"}, {"lalt", "ralt"}, {"lshift", "rshift"})
+# A lock reported by another computer is shared only if you typed on it this
+# recently (Win+L, Ctrl+Cmd+Q). Locks that happen by themselves (idle timeout,
+# lid closed, or noticed only when you move the mouse there) stay on that computer.
+LOCK_KEY_WINDOW = 5.0
 EDGE_ORDER = ("left", "right", "top", "bottom")
 EDGE_NAMES = {"left": "links", "right": "rechts", "top": "boven", "bottom": "onder"}
 
@@ -74,6 +79,7 @@ class Peer:
         self.keymap = keymap
         self.edge = edge
         self.clip = clip  # per computer: each gets the clipboard when you go there
+        self.last_key = 0.0  # when we last sent it a key press
 
     @property
     def key(self):
@@ -134,7 +140,8 @@ class Server:
             srv.close()
             raise
         beacon = Beacon(self.port, self.p.name) if self.discoverable else None
-        self.session = SessionSync(self.p, self.log, self.lock_sync, on_local_change=self._on_local_lock)
+        self.session = SessionSync(self.p, self.log, self.lock_sync, on_local_change=self._on_local_lock,
+                                   share_lock=lambda: self.active is None)
         try:
             self.log("Actief op %s. Wacht op de andere computers..." % local_ip())
             while not self._stop.is_set():
@@ -237,6 +244,9 @@ class Server:
         try:
             while True:
                 msg = chan.recv()
+                if msg.get("t") == "lock" and not self.lock_was_deliberate(peer):
+                    self.log("%s is vergrendeld (niet doorgegeven: je typte er niet op)." % name)
+                    continue
                 if not self.session.handle(msg, source=peer.link):
                     peer.clip.handle(msg)  # heartbeats and unknown messages are ignored
         except Exception as e:
@@ -248,6 +258,10 @@ class Server:
             with self.lock:
                 if self.peers.get(peer.key) is peer:
                     self._drop_locked(peer)
+
+    def lock_was_deliberate(self, peer):
+        with self.lock:
+            return self.active is peer and time.time() - peer.last_key < LOCK_KEY_WINDOW
 
     def _drop_locked(self, peer):
         if self.active is peer:
@@ -399,6 +413,8 @@ class Server:
                 if name is None:
                     return True
                 (self.remote_keys.add if down else self.remote_keys.discard)(name)
+                if down:
+                    self.active.last_key = time.time()
                 self._send({"t": "k", "k": self.active.keymap.get(name, name), "d": down})
                 return True
             if not down and name in self.remote_keys:
