@@ -63,6 +63,33 @@ class INPUT(ctypes.Structure):
 
 
 HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, W.WPARAM, W.LPARAM)
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
+
+
+class WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [("cbSize", W.UINT), ("style", W.UINT), ("lpfnWndProc", WNDPROC),
+                ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int),
+                ("hInstance", W.HINSTANCE), ("hIcon", W.HICON), ("hCursor", W.HANDLE),
+                ("hbrBackground", W.HBRUSH), ("lpszMenuName", W.LPCWSTR),
+                ("lpszClassName", W.LPCWSTR), ("hIconSm", W.HICON)]
+
+
+user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+user32.RegisterClassExW.restype = W.ATOM
+user32.CreateWindowExW.argtypes = [W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_int, W.HWND, W.HMENU, W.HINSTANCE, W.LPVOID]
+user32.CreateWindowExW.restype = W.HWND
+user32.DefWindowProcW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+user32.DefWindowProcW.restype = LRESULT
+user32.CreateCursor.argtypes = [W.HINSTANCE, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_void_p, ctypes.c_void_p]
+user32.CreateCursor.restype = W.HANDLE
+user32.SetCursor.argtypes = [W.HANDLE]
+user32.SetCursor.restype = W.HANDLE
+user32.SetLayeredWindowAttributes.argtypes = [W.HWND, W.DWORD, ctypes.c_ubyte, W.DWORD]
+user32.SetWindowPos.argtypes = [W.HWND, W.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, W.UINT]
+user32.ShowWindowAsync.argtypes = [W.HWND, ctypes.c_int]
+user32.DestroyWindow.argtypes = [W.HWND]
 
 user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, W.HINSTANCE, W.DWORD]
 user32.SetWindowsHookExW.restype = W.HHOOK
@@ -85,6 +112,13 @@ user32.SetClipboardData.restype = W.HANDLE
 user32.PostThreadMessageW.argtypes = [W.DWORD, W.UINT, W.WPARAM, W.LPARAM]
 user32.UnhookWindowsHookEx.argtypes = [W.HHOOK]
 kernel32.GetCurrentThreadId.restype = W.DWORD
+user32.GetClipboardSequenceNumber.restype = W.DWORD
+user32.IsClipboardFormatAvailable.argtypes = [W.UINT]
+user32.RegisterClipboardFormatW.argtypes = [W.LPCWSTR]
+user32.RegisterClipboardFormatW.restype = W.UINT
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+shell32.DragQueryFileW.argtypes = [W.HANDLE, W.UINT, W.LPWSTR, W.UINT]
+shell32.DragQueryFileW.restype = W.UINT
 kernel32.GetModuleHandleW.argtypes = [W.LPCWSTR]
 kernel32.GetModuleHandleW.restype = W.HMODULE
 kernel32.GlobalAlloc.argtypes = [W.UINT, ctypes.c_size_t]
@@ -114,6 +148,22 @@ BUTTON_FLAGS = {  # name: (down flag, up flag, mouseData)
 }
 KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE = 0x1, 0x2, 0x8
 CF_UNICODETEXT = 13
+CF_HDROP = 15
+GMEM_MOVEABLE, GMEM_ZEROINIT = 0x0002, 0x0040
+
+
+class DROPFILES(ctypes.Structure):
+    _fields_ = [("pFiles", W.DWORD), ("pt", W.POINT), ("fNC", W.BOOL), ("fWide", W.BOOL)]
+
+
+def _global_from_bytes(data):
+    handle = kernel32.GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, len(data))
+    if not handle:
+        raise MemoryError("GlobalAlloc mislukt")
+    ptr = kernel32.GlobalLock(handle)
+    ctypes.memmove(ptr, data, len(data))
+    kernel32.GlobalUnlock(handle)
+    return handle
 
 
 def _virtual_bounds():
@@ -139,6 +189,8 @@ class WinPlatform:
         self.handler = None
         self.frozen = None
         self._error = None
+        self.hide_cursor = True
+        self._cover = None  # tiny invisible window with a blank cursor
 
     # ---- general ----
     def screen_bounds(self):
@@ -162,20 +214,48 @@ class WinPlatform:
             user32.CloseClipboard()
 
     def set_clipboard(self, text):
-        data = ctypes.create_unicode_buffer(text)
-        size = ctypes.sizeof(data)
+        data = (text + "\0").encode("utf-16-le")
+        self._set_clipboard_data([(CF_UNICODETEXT, data)])
+
+    def clipboard_seq(self):
+        return int(user32.GetClipboardSequenceNumber())
+
+    def get_clipboard_files(self):
+        if not user32.IsClipboardFormatAvailable(CF_HDROP):
+            return []
+        if not _open_clipboard():
+            return []
+        try:
+            handle = user32.GetClipboardData(CF_HDROP)
+            if not handle:
+                return []
+            count = shell32.DragQueryFileW(handle, 0xFFFFFFFF, None, 0)
+            paths = []
+            for i in range(count):
+                n = shell32.DragQueryFileW(handle, i, None, 0)
+                buf = ctypes.create_unicode_buffer(n + 1)
+                shell32.DragQueryFileW(handle, i, buf, n + 1)
+                paths.append(buf.value)
+            return paths
+        finally:
+            user32.CloseClipboard()
+
+    def set_clipboard_files(self, paths):
+        header = DROPFILES(ctypes.sizeof(DROPFILES), W.POINT(0, 0), False, True)
+        names = ("\0".join(paths) + "\0\0").encode("utf-16-le")
+        effect = user32.RegisterClipboardFormatW("Preferred DropEffect")
+        self._set_clipboard_data([(CF_HDROP, bytes(header) + names),
+                                  (effect, (1).to_bytes(4, "little"))])  # DROPEFFECT_COPY
+
+    def _set_clipboard_data(self, items):
         if not _open_clipboard():
             return
         try:
             user32.EmptyClipboard()
-            handle = kernel32.GlobalAlloc(0x0002, size)  # GMEM_MOVEABLE
-            if not handle:
-                return
-            ptr = kernel32.GlobalLock(handle)
-            ctypes.memmove(ptr, data, size)
-            kernel32.GlobalUnlock(handle)
-            if not user32.SetClipboardData(CF_UNICODETEXT, handle):
-                kernel32.GlobalFree(handle)
+            for fmt, data in items:
+                handle = _global_from_bytes(data)
+                if not user32.SetClipboardData(fmt, handle):
+                    kernel32.GlobalFree(handle)
         finally:
             user32.CloseClipboard()
 
@@ -213,6 +293,11 @@ class WinPlatform:
                     user32.UnhookWindowsHookEx(h)
             ready.set()
             return
+        try:
+            self._create_cover(hmod)
+        except Exception:
+            traceback.print_exc()  # hiding the cursor is optional
+            self._cover = None
         ready.set()
         msg = W.MSG()
         try:
@@ -222,6 +307,52 @@ class WinPlatform:
         finally:
             user32.UnhookWindowsHookEx(mh)
             user32.UnhookWindowsHookEx(kh)
+            if self._cover:
+                user32.DestroyWindow(self._cover)
+                self._cover = None
+
+    # The cursor is parked in the middle of the screen while you work on the
+    # other computer. Hiding it: a tiny, nearly transparent topmost window
+    # under it whose cursor is blank. Created on the hook thread, which pumps
+    # its messages.
+    def _create_cover(self, hmod):
+        self._blank = user32.CreateCursor(hmod, 0, 0, 32, 32,
+                                          ctypes.create_string_buffer(b"\xff" * 128),
+                                          ctypes.create_string_buffer(b"\x00" * 128))
+        self._wndproc = WNDPROC(self._cover_proc)  # keep a reference
+        wc = WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        wc.lpfnWndProc = self._wndproc
+        wc.hInstance = hmod
+        wc.hCursor = self._blank
+        wc.lpszClassName = "mouseshareCursorCover"
+        if not user32.RegisterClassExW(ctypes.byref(wc)):
+            raise OSError("RegisterClassExW %d" % ctypes.get_last_error())
+        ex = 0x00000008 | 0x00000080 | 0x00080000 | 0x08000000  # TOPMOST|TOOLWINDOW|LAYERED|NOACTIVATE
+        hwnd = user32.CreateWindowExW(ex, "mouseshareCursorCover", "", 0x80000000,  # WS_POPUP
+                                      0, 0, 1, 1, None, None, hmod, None)
+        if not hwnd:
+            raise OSError("CreateWindowExW %d" % ctypes.get_last_error())
+        user32.SetLayeredWindowAttributes(hwnd, 0, 1, 0x2)  # LWA_ALPHA: almost invisible
+        self._cover = hwnd
+
+    def _cover_proc(self, hwnd, msg, wparam, lparam):
+        if msg == 0x0020:  # WM_SETCURSOR
+            user32.SetCursor(self._blank)
+            return 1
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _show_cover(self, x, y):
+        if not (self.hide_cursor and self._cover):
+            return
+        user32.SetWindowPos(self._cover, W.HWND(-1), x - 64, y - 64, 128, 128,
+                            0x0010 | 0x0040)  # HWND_TOPMOST, SWP_NOACTIVATE|SWP_SHOWWINDOW
+        user32.SetCursor(self._blank)
+
+    def _hide_cover(self):
+        if self._cover:
+            # Async: this may run on the network thread while the hook thread waits for a lock.
+            user32.ShowWindowAsync(self._cover, 0)  # SW_HIDE
 
     def stop_capture(self):
         self.frozen = None
@@ -292,9 +423,12 @@ class WinPlatform:
         p = W.POINT()
         user32.GetCursorPos(ctypes.byref(p))
         self.frozen = (p.x, p.y)
+        self._show_cover(p.x, p.y)
+        user32.SetCursorPos(p.x, p.y)  # makes Windows ask the cover window for its (blank) cursor
 
     def unfreeze_cursor(self, x, y):
         self.frozen = None
+        self._hide_cover()
         user32.SetCursorPos(int(x), int(y))
 
 

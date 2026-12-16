@@ -20,6 +20,7 @@ if not exist %VENV%\Scripts\python.exe (
   %PY% -m venv %VENV% || goto :fail
 )
 %VENV%\Scripts\python -m pip install -q --upgrade pip pyinstaller || goto :fail
+%VENV%\Scripts\python -m pip install -q -r requirements.txt || goto :fail
 
 echo ==^> Tests
 %VENV%\Scripts\python selftest.py || goto :fail
@@ -30,6 +31,8 @@ if exist dist\mouseshare rmdir /s /q dist\mouseshare
   --name mouseshare ^
   --icon "%CD%\assets\icon.ico" ^
   --add-data "%CD%\assets\icon.ico;assets" ^
+  --add-data "%CD%\assets\icon.png;assets" ^
+  --hidden-import pystray._win32 ^
   --exclude-module plat_mac --exclude-module Quartz ^
   --workpath build\pyinstaller --specpath build --distpath dist ^
   app.py || goto :fail

@@ -1,23 +1,62 @@
 """Tests that need no keyboard/mouse permissions: run with `python3 selftest.py`."""
 
+import os
 import socket
+import sys
+import tempfile
 import threading
+import time
 import unittest
 
+import discovery
 import keymap
-from mouseshare import Server
+import link as linkmod
+import mouseshare
+from mouseshare import Client, Server
 from net import AuthError, Channel, client_handshake, derive_key, server_handshake
 
 
-class FakePlat:
-    name = "mac"
-
+class FakeInjector:
     def __init__(self):
+        self.log = []
+
+    def move(self, x, y):
+        self.log.append(("move", x, y))
+
+    def button(self, b, d):
+        self.log.append(("btn", b, d))
+
+    def scroll(self, dx, dy):
+        self.log.append(("scroll", dx, dy))
+
+    def key(self, k, d):
+        self.log.append(("key", k, d))
+
+    def release_all(self):
+        self.log.append(("release",))
+
+
+class FakePlat:
+    """Stands in for the real OS layer: in-memory clipboard, recorded input."""
+
+    def __init__(self, name="mac", bounds=(0, 0, 1440, 900)):
+        self.name = name
+        self.bounds = list(bounds)
         self.frozen = False
         self.cursor = None
+        self.seq = 0
+        self.text = None
+        self.files = []
+        self.inj = FakeInjector()
 
     def screen_bounds(self):
-        return [0, 0, 1440, 900]
+        return self.bounds
+
+    def start_capture(self, handler):
+        pass
+
+    def stop_capture(self):
+        pass
 
     def freeze_cursor(self):
         self.frozen = True
@@ -26,28 +65,57 @@ class FakePlat:
         self.frozen = False
         self.cursor = (x, y)
 
+    def clipboard_seq(self):
+        return self.seq
+
     def get_clipboard(self):
-        return None
+        return self.text
+
+    def set_clipboard(self, text):
+        self.text, self.files = text, []
+        self.seq += 1
+
+    def get_clipboard_files(self):
+        return self.files
+
+    def set_clipboard_files(self, paths):
+        self.files, self.text = list(paths), None
+        self.seq += 1
+
+    def injector(self):
+        return self.inj
 
 
-def drain(q):
-    out = []
-    while not q.empty():
-        out.append(q.get())
-    return out
+def sent(srv):
+    """Messages the server queued (we don't run a real Link in the switching tests)."""
+    return srv.link.msgs
+
+
+class RecordingLink:
+    def __init__(self):
+        self.msgs = []
+
+    def send(self, msg):
+        if isinstance(msg, dict):
+            self.msgs.append(msg)
+
+    def close(self):
+        pass
 
 
 def make_server(edge="right"):
-    srv = Server(FakePlat(), edge, b"k" * 32, 0)
+    srv = Server(FakePlat(), edge, b"k" * 32, 0, recv_dir=tempfile.mkdtemp())
     srv.chan = object()  # pretend a client is connected
+    srv.link = RecordingLink()
     srv.cb = [0, 0, 1920, 1080]
     srv.keymap = keymap.CMD_CTRL_SWAP
     return srv
 
-
 class Handshake(unittest.TestCase):
     def run_pair(self, spw, cpw):
         a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
         sc, cc = Channel(a), Channel(b)
         res = {}
 
@@ -96,13 +164,13 @@ class Switching(unittest.TestCase):
         self.assertFalse(s.on_move(700, 450, 5, 0))
         self.assertTrue(s.on_move(1439, 450, 5, 0))
         self.assertTrue(s.remote and s.p.frozen)
-        enter = drain(s.outq)[0]
+        enter = sent(s)[0]
         self.assertEqual((enter["t"], enter["x"], enter["y"]), ("enter", 0, 540))
         s.on_move(1439, 450, 100, 10)
-        self.assertEqual(drain(s.outq)[-1], {"t": "m", "x": 100, "y": 550})
+        self.assertEqual(sent(s)[-1], {"t": "m", "x": 100, "y": 550})
         s.on_move(1439, 450, -101, 0)
         self.assertFalse(s.remote)
-        self.assertEqual(drain(s.outq)[-1], {"t": "leave"})
+        self.assertEqual(sent(s)[-1], {"t": "leave"})
         self.assertEqual(s.p.cursor[0], 1437)
 
     def test_no_cross_while_dragging(self):
@@ -114,17 +182,17 @@ class Switching(unittest.TestCase):
     def test_keys_and_swap(self):
         s = make_server()
         s.on_move(1439, 450, 5, 0)
-        drain(s.outq)
+        del sent(s)[:]
         self.assertTrue(s.on_key("lcmd", True))
         self.assertTrue(s.on_key("c", True))
-        self.assertEqual(drain(s.outq), [{"t": "k", "k": "lctrl", "d": True}, {"t": "k", "k": "c", "d": True}])
+        self.assertEqual(sent(s), [{"t": "k", "k": "lctrl", "d": True}, {"t": "k", "k": "c", "d": True}])
 
     def test_key_held_across_switch_is_released_locally(self):
         s = make_server()
         self.assertFalse(s.on_key("lshift", True))   # pressed on the server
         s.on_move(1439, 450, 5, 0)
         self.assertFalse(s.on_key("lshift", False))  # release must reach the server OS
-        self.assertNotIn("k", [m["t"] for m in drain(s.outq)])
+        self.assertNotIn("k", [m["t"] for m in sent(s)])
 
     def test_hotkey_toggles(self):
         s = make_server()
@@ -143,6 +211,165 @@ class Switching(unittest.TestCase):
             for _ in range(3):
                 s.on_move(x, y, back[0], back[1])
             self.assertFalse(s.remote, edge)
+
+
+class Live(unittest.TestCase):
+    """Real server and client over TCP on this machine, with fake mouse/keyboard."""
+
+    PORT = 24990
+
+    def setUp(self):
+        self.saved = (linkmod.RECV_TIMEOUT, linkmod.HEARTBEAT)
+        linkmod.RECV_TIMEOUT, linkmod.HEARTBEAT = 1.0, 0.2  # 10x faster than real
+        Live.PORT += 1
+        self.key = mouseshare.derive_key("testtest")
+        self.sp = FakePlat("mac", (0, 0, 1440, 900))
+        self.cp = FakePlat("windows", (0, 0, 1920, 1080))
+        self.srv = mouseshare.Server(self.sp, "right", self.key, Live.PORT, log=lambda m: None,
+                                     recv_dir=tempfile.mkdtemp(), discoverable=False)
+        threading.Thread(target=self.srv.run, daemon=True).start()
+        time.sleep(0.2)
+        self.cli = Client(self.cp, "127.0.0.1", Live.PORT, self.key, log=lambda m: None,
+                          recv_dir=tempfile.mkdtemp())
+        threading.Thread(target=self.cli.run, daemon=True).start()
+        self.wait(lambda: self.srv.connected and self.cli.connected)
+
+    def tearDown(self):
+        self.cli.stop()
+        self.srv.stop()
+        time.sleep(0.6)
+        linkmod.RECV_TIMEOUT, linkmod.HEARTBEAT = self.saved
+
+    def wait(self, cond, timeout=5):
+        end = time.time() + timeout
+        while time.time() < end:
+            if cond():
+                return
+            time.sleep(0.02)
+        self.fail("timed out")
+
+    def test_input_reaches_client(self):
+        s = self.srv
+        s.on_move(1439, 450, 5, 0)
+        s.on_move(0, 0, 50, 0)
+        s.on_key("lcmd", True)
+        s.on_scroll(0, 120)
+        self.wait(lambda: ("scroll", 0, 120) in self.cp.inj.log)
+        self.assertEqual(self.cp.inj.log[:3], [("move", 0, 540), ("move", 50, 540), ("key", "lctrl", True)])
+
+    def test_stays_connected_during_nonstop_movement(self):
+        # Regression: the server used to drop the client after RECV_TIMEOUT of
+        # continuous movement, throwing the cursor back to the server screen.
+        s = self.srv
+        s.on_move(1439, 450, 5, 0)
+        end = time.time() + 3 * linkmod.RECV_TIMEOUT
+        step = 1
+        while time.time() < end:
+            s.on_move(0, 0, step, 0)
+            step = -step
+            time.sleep(0.005)
+        self.assertTrue(s.remote)
+        self.assertTrue(s.connected)
+        self.assertIsNone(self.sp.cursor)  # never pushed back to the server
+
+    def test_text_clipboard_both_ways(self):
+        self.sp.set_clipboard("van de mac")
+        self.srv.on_move(1439, 450, 5, 0)
+        self.wait(lambda: self.cp.text == "van de mac")
+        self.cp.set_clipboard("van windows")
+        self.srv.on_move(0, 0, -100, 0)  # back to the server
+        self.wait(lambda: self.sp.text == "van windows")
+
+    def test_files_and_folders(self):
+        src = tempfile.mkdtemp()
+        os.makedirs(os.path.join(src, "map", "sub"))
+        big = os.urandom(3 * linkmod.CHUNK + 123)
+        with open(os.path.join(src, "map", "sub", "groot.bin"), "wb") as f:
+            f.write(big)
+        with open(os.path.join(src, "één.txt"), "w", encoding="utf-8") as f:
+            f.write("hallo")
+        os.makedirs(os.path.join(src, "map", "leeg"))
+        self.sp.set_clipboard_files([os.path.join(src, "één.txt"), os.path.join(src, "map")])
+        self.srv.on_move(1439, 450, 5, 0)
+        # mouse keeps moving during the transfer
+        for i in range(50):
+            self.srv.on_move(0, 0, 1, 0)
+        self.wait(lambda: len(self.cp.files) == 2)
+        got = {os.path.basename(p): p for p in self.cp.files}
+        with open(got["één.txt"], encoding="utf-8") as f:
+            self.assertEqual(f.read(), "hallo")
+        with open(os.path.join(got["map"], "sub", "groot.bin"), "rb") as f:
+            self.assertEqual(f.read(), big)
+        self.assertTrue(os.path.isdir(os.path.join(got["map"], "leeg")))
+        self.assertIn(("move", 50, 540), self.cp.inj.log)
+        # unchanged clipboard is not sent back when returning
+        self.srv.on_move(0, 0, -1000, 0)
+        time.sleep(0.5)
+        self.assertEqual(self.sp.files[0], os.path.join(src, "één.txt"))
+
+    def test_rejects_path_escape(self):
+        with self.assertRaises(ValueError):
+            linkmod._safe_rel("../../etc/passwd")
+        with self.assertRaises(ValueError):
+            linkmod._safe_rel("C:/Windows")
+
+
+class Discovery(unittest.TestCase):
+    def test_finds_server_and_client_connects(self):
+        port = 24970
+        finder = discovery.Finder(beacon_port=port)
+        beacon = discovery.Beacon(24850, "mac", interval=0.2, beacon_port=port)
+        try:
+            deadline = time.time() + 5
+            while not finder.found() and time.time() < deadline:
+                time.sleep(0.05)
+            found = finder.found()
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0]["name"], discovery.computer_name())
+            self.assertEqual(found[0]["port"], 24850)
+            cli = Client(FakePlat("windows"), "", 24850, b"k" * 32, log=lambda m: None,
+                         finder=finder, recv_dir=tempfile.mkdtemp())
+            self.assertEqual(cli._target()[0], discovery.computer_name())
+        finally:
+            beacon.stop()
+            finder.stop()
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows only")
+class WindowsClipboard(unittest.TestCase):
+    def test_text_and_files(self):
+        from plat_win import WinPlatform
+        p = WinPlatform()
+        seq = p.clipboard_seq()
+        p.set_clipboard("tekst met € en 🙂")
+        self.assertEqual(p.get_clipboard(), "tekst met € en 🙂")
+        self.assertNotEqual(p.clipboard_seq(), seq)
+        d = tempfile.mkdtemp()
+        a = os.path.join(d, "één.txt")
+        b = os.path.join(d, "map met spatie")
+        open(a, "w").close()
+        os.mkdir(b)
+        p.set_clipboard_files([a, b])
+        self.assertEqual(p.get_clipboard_files(), [a, b])
+
+    def test_screen_and_hooks(self):
+        from plat_win import WinPlatform
+        p = WinPlatform()
+        x0, y0, x1, y1 = p.screen_bounds()
+        self.assertGreater(x1 - x0, 0)
+
+        class H:
+            def __getattr__(self, name):
+                return lambda *a: False
+        p.start_capture(H())
+        try:
+            self.assertIsNotNone(p._cover, "cursor cover window not created")
+            p.freeze_cursor()
+            self.assertIsNotNone(p.frozen)
+            p.unfreeze_cursor(10, 10)
+            self.assertIsNone(p.frozen)
+        finally:
+            p.stop_capture()
 
 
 class Keymap(unittest.TestCase):

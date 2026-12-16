@@ -5,13 +5,13 @@ van het scherm en hij gaat verder op de andere computer; het toetsenbord gaat me
 
 ## Installeren
 
-**Mac**: open `mouseshare-1.0.0-mac.dmg` en sleep **mouseshare** naar **Programma's**.
+**Mac**: open `mouseshare-1.1.0-mac.dmg` en sleep **mouseshare** naar **Programma's**.
 Bij de eerste keer Start vraagt macOS om toestemming: zet mouseshare aan bij
 *Systeeminstellingen > Privacy en beveiliging > Toegankelijkheid* (en
 *Invoermonitoring* als de muis aan de Mac zit). Sluit mouseshare daarna af en open
 het opnieuw.
 
-**Windows**: start `mouseshare-1.0.0-windows-setup.exe` en klik door de installatie.
+**Windows**: start `mouseshare-1.1.0-windows-setup.exe` en klik door de installatie.
 De installer zet mouseshare in het Startmenu en regelt de Windows Firewall.
 
 > Omdat de apps niet bij Apple/Microsoft geregistreerd zijn, waarschuwt je computer
@@ -25,15 +25,23 @@ De installer zet mouseshare in het Startmenu en regelt de Windows Firewall.
 1. Open mouseshare op **beide** computers.
 2. Op de computer **met** muis en toetsenbord: kies *"heeft de muis en het toetsenbord"*
    en waar de andere computer staat (links/rechts/boven/onder).
-3. Op de andere computer: kies *"wordt bestuurd"* en typ het IP-adres dat de eerste
-   computer laat zien.
+3. Op de andere computer: kies *"wordt bestuurd"*. Laat *Automatisch zoeken* staan:
+   mouseshare vindt de computer met de muis zelf op je netwerk. (Lukt dat niet, typ
+   dan het IP-adres dat de eerste computer laat zien.)
 4. Vul op beide hetzelfde wachtwoord in en klik **Start**.
 
 Vink *Automatisch starten bij inloggen* aan, dan hoef je dit nooit meer te doen.
-Het venster sluiten laat mouseshare op de achtergrond doorwerken; **Afsluiten** stopt het.
+Sluit je het venster, dan blijft mouseshare werken vanuit de **menubalk** (Mac) of het
+**systeemvak** (Windows, rechtsonder bij de klok). Daar vind je ook Start/Stop en Afsluiten.
+Het icoon is gekleurd als de computers verbonden zijn.
 
-- Cmd en Ctrl worden omgewisseld tussen Mac en Windows (Cmd+C op de Mac = Ctrl+C op Windows)
-- Gekopieerde tekst gaat mee naar het andere scherm
+Wat het kan:
+- Muis, klikken, slepen, scrollen en toetsenbord met sneltoetsen. Cmd en Ctrl worden
+  omgewisseld tussen Mac en Windows (Cmd+C op de Mac = Ctrl+C op Windows)
+- **Kopiëren en plakken tussen de computers**: tekst, bestanden én mappen (tot 500 MB).
+  Kopieer op de ene computer, ga met de muis naar de andere en plak.
+- De muis op je hoofdcomputer verdwijnt zolang je op de andere werkt
+- De computers vinden elkaar automatisch, ook als het IP-adres verandert
 - Alles is versleuteld met je wachtwoord
 - **Ctrl+Alt+Shift+L** springt direct naar het andere scherm en terug
 
@@ -70,4 +78,7 @@ Versie ophogen: pas `VERSION` aan in `app.py`.
   (`python mouseshare.py server --edge right` / `client --server <ip>`)
 - `plat_mac.py` / `plat_win.py`: muis en toetsenbord per besturingssysteem
 - `net.py`: verbinding, wachtwoord en versleuteling
+- `link.py`: verzenden met voorrang voor de muis, hartslag, klembord en bestanden
+- `discovery.py`: elkaar automatisch vinden op het netwerk
+- `tray.py`: icoon in de menubalk / het systeemvak
 - Tests: `python selftest.py`

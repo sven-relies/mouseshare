@@ -37,9 +37,18 @@ def derive_key(password):
     return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), b"mouseshare/v1", 200000)
 
 
+_COUNTERS = [struct.pack(">I", i) for i in range(1 << 15)]  # covers 1 MiB frames
+
+
 def _keystream(key, seq, n):
-    blocks = (n + 31) // 32
-    return b"".join(_h(key, seq, struct.pack(">I", i)) for i in range(blocks))[:n]
+    # Block i = HMAC(key, seq || i). Copying a primed HMAC avoids redoing the key setup.
+    base = hmac.new(key, seq, hashlib.sha256)
+    out = []
+    for i in range((n + 31) // 32):
+        c = base.copy()
+        c.update(_COUNTERS[i] if i < len(_COUNTERS) else struct.pack(">I", i))
+        out.append(c.digest())
+    return b"".join(out)[:n]
 
 
 def _xor(a, b):

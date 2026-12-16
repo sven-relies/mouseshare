@@ -34,7 +34,25 @@ BUTTON_NUMBER = {"middle": 2, "x1": 3, "x2": 4}
 # the cursor is on the other computer so a swipe doesn't switch Mac spaces.
 GESTURE_TYPES = (18, 19, 20, 29, 30, 31, 32)
 
-_CLIP_ENV = dict(os.environ, LANG="en_US.UTF-8", LC_CTYPE="en_US.UTF-8")
+
+def _allow_background_cursor_hiding():
+    """macOS only lets the frontmost app hide the cursor, unless this (private,
+    long-standing) connection property is set. Comparable tools do the same."""
+    try:
+        import ctypes
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cg._CGSDefaultConnection.restype = ctypes.c_int
+        cg.CGSSetConnectionProperty.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+        cg.CGSSetConnectionProperty.restype = ctypes.c_int
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        key = cf.CFStringCreateWithCString(None, b"SetsCursorInBackground", 0x08000100)
+        true = ctypes.c_void_p.in_dll(cf, "kCFBooleanTrue")
+        cid = cg._CGSDefaultConnection()
+        return cg.CGSSetConnectionProperty(cid, cid, key, true) == 0
+    except (OSError, AttributeError, ValueError):
+        return False
 
 
 def _display_bounds():
@@ -55,23 +73,53 @@ class MacPlatform:
         self.tap = None
         self._mods_down = set()
         self._error = None
+        self._pb = None
+        self._pb_lock = threading.Lock()
+        self.hide_cursor = True
+        self._cursor_hidden = False
+        self._can_hide = None
 
     # ---- general ----
     def screen_bounds(self):
         return _display_bounds()
 
+    # ---- clipboard (NSPasteboard) ----
+    def __init_pasteboard(self):
+        if self._pb is None:
+            import AppKit
+            self._ak = AppKit
+            self._pb = AppKit.NSPasteboard.generalPasteboard()
+        return self._pb
+
+    def clipboard_seq(self):
+        with self._pb_lock:
+            return int(self.__init_pasteboard().changeCount())
+
     def get_clipboard(self):
-        try:
-            out = subprocess.run(["pbpaste"], capture_output=True, env=_CLIP_ENV, timeout=3)
-            return out.stdout.decode("utf-8", "replace")
-        except Exception:
-            return None
+        with self._pb_lock:
+            pb = self.__init_pasteboard()
+            text = pb.stringForType_(self._ak.NSPasteboardTypeString)
+            return str(text) if text is not None else None
 
     def set_clipboard(self, text):
-        try:
-            subprocess.run(["pbcopy"], input=text.encode("utf-8"), env=_CLIP_ENV, timeout=3)
-        except Exception:
-            pass
+        with self._pb_lock:
+            pb = self.__init_pasteboard()
+            pb.clearContents()
+            pb.setString_forType_(text, self._ak.NSPasteboardTypeString)
+
+    def get_clipboard_files(self):
+        with self._pb_lock:
+            pb = self.__init_pasteboard()
+            ak = self._ak
+            urls = pb.readObjectsForClasses_options_(
+                [ak.NSURL], {ak.NSPasteboardURLReadingFileURLsOnlyKey: True}) or []
+            return [str(u.path()) for u in urls if u.isFileURL()]
+
+    def set_clipboard_files(self, paths):
+        with self._pb_lock:
+            pb = self.__init_pasteboard()
+            pb.clearContents()
+            pb.writeObjects_([self._ak.NSURL.fileURLWithPath_(p) for p in paths])
 
     def injector(self):
         return MacInjector()
@@ -138,6 +186,7 @@ class MacPlatform:
             Q.CFMachPortInvalidate(tap)
             Q.CFRunLoopStop(self._loop)
         Q.CGAssociateMouseAndMouseCursorPosition(True)
+        self._show_cursor()
 
     def _callback(self, proxy, etype, event, refcon):
         try:
@@ -200,10 +249,22 @@ class MacPlatform:
     def freeze_cursor(self):
         # Cursor stops moving but the mouse still reports movement (deltas).
         Q.CGAssociateMouseAndMouseCursorPosition(False)
+        if self.hide_cursor and not self._cursor_hidden:
+            if self._can_hide is None:
+                self._can_hide = _allow_background_cursor_hiding()
+            if self._can_hide:
+                Q.CGDisplayHideCursor(Q.CGMainDisplayID())
+                self._cursor_hidden = True
 
     def unfreeze_cursor(self, x, y):
         Q.CGWarpMouseCursorPosition((x, y))
         Q.CGAssociateMouseAndMouseCursorPosition(True)
+        self._show_cursor()
+
+    def _show_cursor(self):
+        if self._cursor_hidden:
+            Q.CGDisplayShowCursor(Q.CGMainDisplayID())
+            self._cursor_hidden = False
 
 
 class MacInjector:

@@ -1,4 +1,4 @@
-"""mouseshare desktop app: settings window + background engine.
+"""mouseshare desktop app: settings window, menu bar / tray icon, background engine.
 
 This is the entry point the installers ship. `mouseshare.py` stays usable
 as a command-line tool.
@@ -8,15 +8,15 @@ import json
 import os
 import queue
 import socket
-import subprocess
 import sys
 import threading
 import time
 
 APP_NAME = "mouseshare"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 FROZEN = getattr(sys, "frozen", False)
-INSTANCE_PORT = 24851  # localhost-only lock so the app runs once
+INSTANCE_PORT = 24851  # localhost-only: keeps the app single and lets a 2nd launch show the window
+AUTO = "Automatisch zoeken"
 
 
 def data_dir():
@@ -27,6 +27,12 @@ def data_dir():
     path = os.path.join(base, APP_NAME)
     os.makedirs(path, exist_ok=True)
     return path
+
+
+def resource_dir():
+    if FROZEN:
+        return os.path.join(sys._MEIPASS, "assets")
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 
 
 def setup_logging():
@@ -48,13 +54,16 @@ setup_logging()
 import tkinter as tk  # noqa: E402
 from tkinter import messagebox, ttk  # noqa: E402
 
+from discovery import Finder  # noqa: E402
 from mouseshare import Client, Server, load_platform, local_ip  # noqa: E402
 from net import DEFAULT_PORT, derive_key  # noqa: E402
+from tray import create_tray  # noqa: E402
 
 CONFIG_PATH = os.path.join(data_dir(), "config.json")
+RECV_DIR = os.path.join(data_dir(), "ontvangen")
 EDGES = [("rechts", "right"), ("links", "left"), ("boven", "top"), ("onder", "bottom")]
-DEFAULTS = {"role": "server", "edge": "right", "host": "", "swap": True,
-            "invert_scroll": False, "key": "", "port": DEFAULT_PORT}
+DEFAULTS = {"role": "server", "edge": "right", "host": "", "server_name": "", "swap": True,
+            "invert_scroll": False, "hide_cursor": True, "key": "", "port": DEFAULT_PORT}
 
 
 def load_config():
@@ -140,13 +149,16 @@ MAC_PLIST_TEMPLATE = """<?xml version="1.0" encoding="UTF-8"?>
 # ---------------------------------------------------------------- window
 
 class App:
-    def __init__(self, root, autostart_launch):
+    def __init__(self, root, autostart_launch, instance_sock=None, with_tray=True):
         self.root = root
         self.plat = load_platform()
         self.cfg = load_config()
         self.engine = None
         self.thread = None
         self.events = queue.Queue()
+        self.connected = False
+        self.finder = None
+        self.choice_map = {}
 
         root.title(APP_NAME)
         root.resizable(False, False)
@@ -154,19 +166,31 @@ class App:
         if sys.platform == "darwin":
             root.createcommand("::tk::mac::ReopenApplication", self.show)
             root.createcommand("::tk::mac::Quit", self.quit)
-        elif FROZEN:
+        else:
             try:
-                root.iconbitmap(os.path.join(sys._MEIPASS, "assets", "icon.ico"))
-            except (tk.TclError, AttributeError):
+                root.iconbitmap(os.path.join(resource_dir(), "icon.ico"))
+            except tk.TclError:
                 pass
+
+        self.tray = None
+        if with_tray:
+            post = self.events.put
+            self.tray = create_tray(resource_dir(),
+                                    on_show=lambda: post(("show", None)),
+                                    on_toggle=lambda: post(("toggle", None)),
+                                    on_quit=lambda: post(("quit", None)))
+        if instance_sock is not None:
+            threading.Thread(target=self._instance_listener, args=(instance_sock,), daemon=True).start()
 
         self._build()
         self._on_role()
+        self._update_tray("Gestopt")
         root.after(100, self._poll)
+        root.after(500, self._refresh_found)
 
         if autostart_launch and self.cfg["key"]:
             self.start()
-            root.after(300, root.iconify)
+            root.after(300, self.hide)
 
     # ---- layout ----
     def _build(self):
@@ -176,7 +200,8 @@ class App:
         f.columnconfigure(1, weight=1)
         row = 0
 
-        ttk.Label(f, text="mouseshare", font=("", 18, "bold")).grid(row=row, column=0, columnspan=2, sticky="w")
+        ttk.Label(f, text="mouseshare", font=("", 18, "bold")).grid(row=row, column=0, sticky="w")
+        ttk.Label(f, text="versie " + VERSION, foreground="gray").grid(row=row, column=1, sticky="e")
         row += 1
         ttk.Label(f, text="Eén muis en toetsenbord voor je Mac en Windows-pc.").grid(
             row=row, column=0, columnspan=2, sticky="w", pady=(0, 12))
@@ -199,9 +224,10 @@ class App:
         self.edge = tk.StringVar(value=dict((v, k) for k, v in EDGES)[c["edge"]])
         ttk.Combobox(s, textvariable=self.edge, values=[k for k, _ in EDGES], state="readonly",
                      width=10).grid(row=0, column=1, sticky="w", padx=(8, 0))
-        ttk.Label(s, text="Vul op de andere computer dit IP-adres in:").grid(row=1, column=0, sticky="w", pady=(8, 0))
-        ip = ttk.Entry(s, width=16, font=("", 13, "bold"))
-        ip.insert(0, local_ip())
+        ttk.Label(s, text="Naam van deze computer / IP-adres:").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        from discovery import computer_name
+        ip = ttk.Entry(s, width=30)
+        ip.insert(0, "%s  (%s)" % (computer_name(), local_ip()))
         ip.configure(state="readonly")
         ip.grid(row=1, column=1, sticky="w", padx=(8, 0), pady=(8, 0))
         self.swap = tk.BooleanVar(value=c["swap"])
@@ -210,13 +236,19 @@ class App:
         self.invert = tk.BooleanVar(value=c["invert_scroll"])
         ttk.Checkbutton(s, text="Scrollrichting omdraaien op de andere computer",
                         variable=self.invert).grid(row=3, column=0, columnspan=2, sticky="w")
+        self.hide_cursor = tk.BooleanVar(value=c["hide_cursor"])
+        ttk.Checkbutton(s, text="Muis op deze computer verbergen als je op de andere werkt",
+                        variable=self.hide_cursor).grid(row=4, column=0, columnspan=2, sticky="w")
 
         # client options
         self.client_box = cl = ttk.Frame(f, padding=(0, 12, 0, 0))
         cl.grid(row=row, column=0, columnspan=2, sticky="ew")
-        ttk.Label(cl, text="IP-adres van de computer met de muis:").grid(row=0, column=0, sticky="w")
-        self.host = tk.StringVar(value=c["host"])
-        ttk.Entry(cl, textvariable=self.host, width=18).grid(row=0, column=1, sticky="w", padx=(8, 0))
+        ttk.Label(cl, text="Computer met de muis:").grid(row=0, column=0, sticky="w")
+        self.target = tk.StringVar(value=c["host"] or (c["server_name"] or AUTO))
+        self.target_box = ttk.Combobox(cl, textvariable=self.target, width=32, values=[AUTO])
+        self.target_box.grid(row=0, column=1, sticky="w", padx=(8, 0))
+        self.found_label = ttk.Label(cl, foreground="gray", text="Zoekt op het netwerk...")
+        self.found_label.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
         row += 1
 
         ttk.Label(f, text="Wachtwoord (hetzelfde op beide computers):").grid(
@@ -245,15 +277,17 @@ class App:
         row += 1
 
         self.status = tk.StringVar(value="Gestopt.")
-        ttk.Label(f, textvariable=self.status, wraplength=420, font=("", 11, "bold")).grid(
+        ttk.Label(f, textvariable=self.status, wraplength=440, font=("", 11, "bold")).grid(
             row=row, column=0, columnspan=2, sticky="w", pady=(12, 4))
         row += 1
-        self.log_box = tk.Text(f, height=6, width=60, state="disabled", relief="flat",
+        self.log_box = tk.Text(f, height=6, width=62, state="disabled", relief="flat",
                                font=("Menlo" if sys.platform == "darwin" else "Consolas", 10))
         self.log_box.grid(row=row, column=0, columnspan=2, sticky="ew")
         row += 1
-        ttk.Label(f, foreground="gray",
-                  text="Sneltoets Ctrl+Alt+Shift+L: direct naar het andere scherm en terug.").grid(
+        paste = "Cmd" if sys.platform == "darwin" else "Ctrl"
+        ttk.Label(f, foreground="gray", justify="left", text=(
+            "Kopieer tekst of bestanden en plak ze op de andere computer (%s+V).\n"
+            "Sneltoets Ctrl+Alt+Shift+L: direct naar het andere scherm en terug." % paste)).grid(
             row=row, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self.inputs = [child for frame in (box, s, cl) for child in frame.winfo_children()]
 
@@ -264,6 +298,23 @@ class App:
         else:
             self.server_box.grid_remove()
             self.client_box.grid()
+            if self.finder is None:
+                try:
+                    self.finder = Finder()
+                except OSError as e:
+                    self.found_label.configure(text="Automatisch zoeken werkt niet: %s" % e)
+
+    def _refresh_found(self):
+        if self.finder:
+            servers = self.finder.found()
+            self.choice_map = {"%s  (%s)" % (s["name"], s["ip"]): s["name"] for s in servers}
+            self.target_box.configure(values=[AUTO] + list(self.choice_map))
+            if servers:
+                names = ", ".join(s["name"] for s in servers)
+                self.found_label.configure(text="Gevonden: " + names)
+            else:
+                self.found_label.configure(text="Nog niets gevonden. Staat mouseshare aan op de computer met de muis?")
+        self.root.after(2000, self._refresh_found)
 
     def _on_autostart(self):
         try:
@@ -271,7 +322,7 @@ class App:
         except OSError as e:
             messagebox.showerror(APP_NAME, "Automatisch starten instellen lukte niet:\n%s" % e)
 
-    # ---- log / status (engine threads -> Tk thread) ----
+    # ---- events from other threads -> Tk thread ----
     def log(self, text):
         self.events.put(("log", text))
 
@@ -280,23 +331,53 @@ class App:
             while True:
                 kind, data = self.events.get_nowait()
                 if kind == "log":
-                    self.status.set(data)
-                    self.log_box.configure(state="normal")
-                    self.log_box.insert("end", time.strftime("%H:%M:%S ") + data + "\n")
-                    self.log_box.see("end")
-                    self.log_box.configure(state="disabled")
-                    print(data)
+                    self._show_log(data)
                 elif kind == "stopped":
                     self.engine = self.thread = None
                     self._set_running(False)
                     if data:
                         self.status.set(data)
+                        self.show()
                         messagebox.showerror(APP_NAME, data)
                     else:
                         self.status.set("Gestopt.")
+                    self._update_tray(data or "Gestopt")
+                elif kind == "connected":
+                    name, ip = data
+                    if self.cfg["role"] == "client" and not self.cfg["host"] and name != self.cfg["server_name"]:
+                        self.cfg["server_name"] = name  # remember it, so a new IP address is no problem
+                        save_config(self.cfg)
+                elif kind == "show":
+                    self.show()
+                elif kind == "toggle":
+                    self.toggle()
+                elif kind == "quit":
+                    self.quit()
+                    return
         except queue.Empty:
             pass
+        connected = bool(self.engine and self.engine.connected)
+        if connected != self.connected:
+            self.connected = connected
+            self._update_tray(self.status.get())
         self.root.after(100, self._poll)
+
+    def _show_log(self, text):
+        self.status.set(text)
+        self.log_box.configure(state="normal")
+        self.log_box.insert("end", time.strftime("%H:%M:%S ") + text + "\n")
+        self.log_box.see("end")
+        self.log_box.configure(state="disabled")
+        print(text)
+        self._update_tray(text)
+
+    def _update_tray(self, text):
+        if self.tray:
+            try:
+                self.tray.set_status(text.rstrip("."), bool(self.engine), self.connected)
+            except Exception:
+                import traceback
+                traceback.print_exc()
 
     def _set_running(self, running):
         self.start_btn.configure(text="Stop" if running else "Start")
@@ -313,31 +394,42 @@ class App:
         else:
             self.start()
 
+    def _read_target(self):
+        text = self.target.get().strip()
+        if not text or text == AUTO:
+            return "", self.cfg["server_name"]
+        if text in self.choice_map:
+            return "", self.choice_map[text]
+        if text == self.cfg["server_name"]:
+            return "", text
+        return text, self.cfg["server_name"]  # typed by hand: an IP address or computer name
+
     def start(self):
         c = self.cfg
         c["role"] = self.role.get()
         c["edge"] = dict(EDGES)[self.edge.get()]
-        c["host"] = self.host.get().strip()
+        c["host"], c["server_name"] = self._read_target()
         c["swap"] = self.swap.get()
         c["invert_scroll"] = self.invert.get()
+        c["hide_cursor"] = self.hide_cursor.get()
         pw = self.password.get()
         if pw:
             if len(pw) < 8:
+                self.show()
                 messagebox.showwarning(APP_NAME, "Kies een wachtwoord van minstens 8 tekens.")
                 return
             c["key"] = derive_key(pw).hex()
             self.password.set("")
             self.pw_hint.configure(text="opgeslagen; leeg laten = zo houden")
         if not c["key"]:
+            self.show()
             messagebox.showwarning(APP_NAME, "Vul een wachtwoord in (hetzelfde op beide computers).")
-            return
-        if c["role"] == "client" and not c["host"]:
-            messagebox.showwarning(APP_NAME, "Vul het IP-adres van de computer met de muis in.")
             return
         save_config(c)
 
         missing = self.plat.ensure_permissions(capture=c["role"] == "server")
         if missing:
+            self.show()
             messagebox.showinfo(
                 APP_NAME,
                 "macOS moet mouseshare eerst toestemming geven.\n\n"
@@ -348,11 +440,17 @@ class App:
 
         key = bytes.fromhex(c["key"])
         if c["role"] == "server":
+            self.plat.hide_cursor = c["hide_cursor"]
             self.engine = Server(self.plat, c["edge"], key, c["port"], swap=c["swap"],
-                                 invert_scroll=c["invert_scroll"], log=self.log)
+                                 invert_scroll=c["invert_scroll"], log=self.log, recv_dir=RECV_DIR)
         else:
-            self.engine = Client(self.plat, c["host"], c["port"], key, log=self.log)
-            self.log("Zoekt %s..." % c["host"])
+            if self.finder is None and not c["host"]:
+                self.finder = Finder()
+            self.engine = Client(self.plat, c["host"], c["port"], key, log=self.log,
+                                 server_name=c["server_name"] or None, recv_dir=RECV_DIR,
+                                 finder=self.finder,
+                                 on_connected=lambda n, ip: self.events.put(("connected", (n, ip))))
+            self.log("Zoekt %s..." % (c["host"] or c["server_name"] or "de computer met de muis"))
         engine = self.engine
 
         def run():
@@ -368,6 +466,7 @@ class App:
         self.thread = threading.Thread(target=run, daemon=True)
         self.thread.start()
         self._set_running(True)
+        self._update_tray(self.status.get())
 
     def stop(self, wait=False):
         engine, thread = self.engine, self.thread
@@ -378,18 +477,40 @@ class App:
 
     # ---- window ----
     def show(self):
+        if self.tray:
+            self.tray.set_dock_visible(True)
         self.root.deiconify()
         self.root.lift()
+        self.root.focus_force()
+
+    def hide(self):
+        if self.tray:
+            self.root.withdraw()
+            self.tray.set_dock_visible(False)  # Mac: only the menu bar icon stays
+        else:
+            self.root.iconify()
 
     def on_close(self):
         if self.engine:
-            self.root.iconify()  # keep sharing in the background
+            self.hide()  # keep sharing in the background
         else:
             self.quit()
 
     def quit(self):
         self.stop(wait=True)
+        if self.tray:
+            self.tray.stop()
         self.root.destroy()
+
+    def _instance_listener(self, sock):
+        """A second launch of the app connects here: show this window instead."""
+        while True:
+            try:
+                conn, _ = sock.accept()
+                conn.close()
+                self.events.put(("show", None))
+            except OSError:
+                return
 
 
 def acquire_single_instance():
@@ -398,27 +519,44 @@ def acquire_single_instance():
         s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
     try:
         s.bind(("127.0.0.1", INSTANCE_PORT))
-        s.listen(1)
+        s.listen(2)
         return s
     except OSError:
+        s.close()
         return None
+
+
+def wake_running_instance():
+    try:
+        socket.create_connection(("127.0.0.1", INSTANCE_PORT), timeout=2).close()
+        return True
+    except OSError:
+        return False
 
 
 def main():
     if "--smoke-test" in sys.argv:  # used by the build scripts
         root = tk.Tk()
-        App(root, autostart_launch=False)
+        App(root, autostart_launch=False, with_tray=False)
         root.update()
+        tray = create_tray(resource_dir(), lambda: None, lambda: None, lambda: None)
+        print("tray:", type(tray).__name__ if tray else "GEEN")
+        if tray:
+            tray.set_status("test", False, False)
+            time.sleep(1)
+            tray.stop()
         root.destroy()
         print("smoke test ok")
         return
     lock = acquire_single_instance()
+    if lock is None and wake_running_instance():
+        return  # the running copy shows its window
     root = tk.Tk()
     if lock is None:
         root.withdraw()
-        messagebox.showinfo(APP_NAME, "mouseshare draait al. Kijk in het Dock of de taakbalk.")
+        messagebox.showinfo(APP_NAME, "mouseshare draait al. Kijk in de menubalk of het systeemvak.")
         return
-    App(root, autostart_launch="--autostart" in sys.argv)
+    App(root, autostart_launch="--autostart" in sys.argv, instance_sock=lock)
     root.mainloop()
 
 

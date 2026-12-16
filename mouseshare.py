@@ -5,23 +5,26 @@ Server = de computer waar de muis en het toetsenbord aan vastzitten.
 Client = de andere computer.
 
     python3 mouseshare.py server --edge right --password <geheim>
-    python  mouseshare.py client --server <ip-van-server> --password <geheim>
+    python  mouseshare.py client [--server <ip>] --password <geheim>
 
+Zonder --server zoekt de client de server zelf op het netwerk.
 Sneltoets Ctrl+Alt+Shift+L (op de server-toetsen) wisselt direct van scherm.
 """
 
 import argparse
 import getpass
-import queue
+import os
 import socket
 import sys
+import tempfile
 import threading
-import time
 
+import link as linkmod
+from discovery import Beacon, Finder
 from keymap import CMD_CTRL_SWAP
+from link import ClipSync, Link
 from net import DEFAULT_PORT, AuthError, Channel, client_handshake, derive_key, server_handshake
 
-CLIP_LIMIT = 1024 * 1024
 OS_NAMES = {"mac": "Mac", "windows": "Windows"}
 HOTKEY_GROUPS = ({"lctrl", "rctrl"}, {"lalt", "ralt"}, {"lshift", "rshift"})
 
@@ -34,6 +37,10 @@ def load_platform():
         from plat_win import WinPlatform
         return WinPlatform()
     sys.exit("mouseshare werkt alleen op macOS en Windows.")
+
+
+def default_recv_dir():
+    return os.path.join(tempfile.gettempdir(), "mouseshare-ontvangen")
 
 
 def _map(v, a0, a1, b0, b1):
@@ -56,7 +63,8 @@ def local_ip():
 # --------------------------------------------------------------------------
 
 class Server:
-    def __init__(self, plat, edge, key, port, swap=True, invert_scroll=False, log=print):
+    def __init__(self, plat, edge, key, port, swap=True, invert_scroll=False, log=print,
+                 recv_dir=None, discoverable=True):
         self.p = plat
         self.log = log
         self._stop = threading.Event()
@@ -65,14 +73,15 @@ class Server:
         self.port = port
         self.swap = swap
         self.invert_scroll = invert_scroll
+        self.discoverable = discoverable
         self.lock = threading.RLock()
         self.sb = plat.screen_bounds()
+        self.clip = ClipSync(plat, recv_dir or default_recv_dir(), log)
 
         self.chan = None
+        self.link = None
         self.cb = None          # client screen bounds
         self.keymap = {}
-        self.outq = queue.Queue()
-        self.last_clip = None
 
         self.remote = False
         self.vx = self.vy = 0.0
@@ -84,7 +93,7 @@ class Server:
 
     # ---- network ----
     def run(self):
-        """Blocks until stop() is called. Raises RuntimeError/OSError on startup failure."""
+        """Blocks until stop() is called. Raises RuntimeError on startup failure."""
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
@@ -94,7 +103,12 @@ class Server:
             raise RuntimeError("Poort %d is al in gebruik (draait mouseshare al?)." % self.port)
         srv.listen(2)
         srv.settimeout(0.5)  # lets stop() and Ctrl+C through
-        self.p.start_capture(self)
+        try:
+            self.p.start_capture(self)
+        except Exception:
+            srv.close()
+            raise
+        beacon = Beacon(self.port, self.p.name) if self.discoverable else None
         try:
             self.log("Actief op %s. Wacht op de andere computer..." % local_ip())
             while not self._stop.is_set():
@@ -105,6 +119,8 @@ class Server:
                 conn.settimeout(None)
                 threading.Thread(target=self._serve, args=(conn, addr), daemon=True).start()
         finally:
+            if beacon:
+                beacon.stop()
             srv.close()
             with self.lock:
                 if self.chan:
@@ -113,6 +129,10 @@ class Server:
 
     def stop(self):
         self._stop.set()
+
+    @property
+    def connected(self):
+        return self.chan is not None
 
     def _serve(self, conn, addr):
         conn.settimeout(10)
@@ -124,63 +144,44 @@ class Server:
             self.log("Verbinding van %s geweigerd: %s" % (addr[0], e))
             chan.close()
             return
-        q = queue.Queue()
+        conn.settimeout(linkmod.RECV_TIMEOUT)
         with self.lock:
             if self._stop.is_set():
                 chan.close()
                 return
             if self.chan:
                 self._drop_locked()
-            self.chan, self.cb, self.outq = chan, bounds, q
+            self.chan, self.cb = chan, bounds
+            self.link = Link(chan)
             swap = self.swap and info.get("os") != self.p.name
             self.keymap = CMD_CTRL_SWAP if swap else {}
         self.log("Verbonden met %s (%s)%s." % (
-            addr[0], OS_NAMES.get(info.get("os"), "?"), ", Cmd en Ctrl omgewisseld" if swap else ""))
-        threading.Thread(target=self._sender, args=(chan, q), daemon=True).start()
+            info.get("name") or addr[0], OS_NAMES.get(info.get("os"), "?"),
+            ", Cmd en Ctrl omgewisseld" if swap else ""))
         try:
             while True:
-                msg = chan.recv()
-                if msg.get("t") == "clip":
-                    text = msg.get("text") or ""
-                    if text and text != self.last_clip:
-                        self.last_clip = text
-                        self.p.set_clipboard(text)
+                self.clip.handle(chan.recv())  # heartbeats and unknown messages are ignored
         except Exception as e:
-            if not self._stop.is_set():
-                self.log("Verbinding met %s verbroken. Wacht op de andere computer..." % addr[0])
+            if not self._stop.is_set() and self.chan is chan:
+                print("verbinding verbroken: %r" % e)
+                self.log("Verbinding met %s verbroken. Wacht op de andere computer..."
+                         % (info.get("name") or addr[0]))
         finally:
+            self.clip.abort()
             with self.lock:
                 if self.chan is chan:
                     self._drop_locked()
 
-    def _sender(self, chan, q):
-        while True:
-            try:
-                item = q.get(timeout=2)
-            except queue.Empty:
-                item = {"t": "ping"}
-            if item is None:
-                return
-            if item.get("t") == "enter":
-                clip = self.p.get_clipboard()
-                if clip and clip != self.last_clip and len(clip) <= CLIP_LIMIT:
-                    self.last_clip = clip
-                    item["clip"] = clip
-            try:
-                chan.send(item)
-            except Exception:
-                chan.close()
-                return
-
     def _drop_locked(self):
         if self.remote:
             self._leave_locked(*self._server_center(), notify=False)
-        self.outq.put(None)
+        self.link.close()
         self.chan.close()
-        self.chan = None
+        self.chan = self.link = None
 
     def _send(self, msg):
-        self.outq.put(msg)
+        if self.link:
+            self.link.send(msg)
 
     # ---- geometry ----
     def _server_center(self):
@@ -224,6 +225,7 @@ class Server:
         self.vx, self.vy = float(cx), float(cy)
         self.p.freeze_cursor()
         self._send({"t": "enter", "x": round(cx), "y": round(cy)})
+        self._send(self.clip.push)  # our clipboard goes along (runs on the sender thread)
 
     def _leave_locked(self, sx, sy, notify=True):
         self.remote = False
@@ -311,15 +313,23 @@ class Server:
 # --------------------------------------------------------------------------
 
 class Client:
-    def __init__(self, plat, host, port, key, log=print):
+    """host="" means: find the server on the network (prefer server_name)."""
+
+    def __init__(self, plat, host, port, key, log=print, server_name=None, recv_dir=None,
+                 on_connected=None, finder=None):
         self.p = plat
-        self.host = host
+        self.host = (host or "").strip()
         self.port = port
         self.key = key
+        self.server_name = server_name
+        self.on_connected = on_connected
+        self.finder = finder
+        self.clip = ClipSync(plat, recv_dir or default_recv_dir(), log)
         self._log = log
         self._last_log = None
         self._stop = threading.Event()
         self._chan = None
+        self.connected = False
 
     def log(self, text):
         if text != self._last_log:  # don't repeat "no connection" every retry
@@ -332,20 +342,59 @@ class Client:
         if chan:
             chan.close()
 
+    def _target(self):
+        """(name, ip, port) to connect to, or None while nothing suitable is found."""
+        if self.host:
+            return self.host, self.host, self.port
+        servers = self.finder.found()
+        for s in servers:
+            if s["name"] == self.server_name:
+                return s["name"], s["ip"], s["port"]
+        if len(servers) == 1:  # the only one around (also if it was renamed)
+            s = servers[0]
+            return s["name"], s["ip"], s["port"]
+        if len(servers) > 1:
+            self.log("Meerdere computers met mouseshare gevonden: kies er een in de instellingen.")
+            return None
+        self.log("Zoekt %s op het netwerk... (staat mouseshare daar aan?)"
+                 % (self.server_name or "de computer met de muis"))
+        return None
+
     def run(self):
+        own_finder = self.finder is None and not self.host
+        if own_finder:
+            self.finder = Finder()
+        try:
+            self._loop()
+        finally:
+            if own_finder:
+                self.finder.stop()
+
+    def _loop(self):
         inj = self.p.injector()
-        last_clip = None
         while not self._stop.is_set():
-            chan = None
+            target = self._target()
+            if not target:
+                self._stop.wait(1)
+                continue
+            name, ip, port = target
+            chan = link = None
             try:
-                sock = socket.create_connection((self.host, self.port), timeout=5)
+                sock = socket.create_connection((ip, port), timeout=5)
                 sock.settimeout(10)
                 chan = self._chan = Channel(sock)
                 if self._stop.is_set():
                     break
-                info = client_handshake(chan, self.key, {"os": self.p.name, "bounds": self.p.screen_bounds()})
+                from discovery import computer_name
+                info = client_handshake(chan, self.key, {"os": self.p.name, "name": computer_name(),
+                                                         "bounds": self.p.screen_bounds()})
+                sock.settimeout(linkmod.RECV_TIMEOUT)
+                link = Link(chan)
+                self.connected = True
                 self.log("Verbonden met %s (%s). Beweeg de muis over de rand van dat scherm."
-                         % (self.host, OS_NAMES.get(info.get("os"), "?")))
+                         % (name, OS_NAMES.get(info.get("os"), "?")))
+                if self.on_connected:
+                    self.on_connected(name, ip)
                 while True:
                     msg = chan.recv()
                     t = msg.get("t")
@@ -358,27 +407,31 @@ class Client:
                     elif t == "k":
                         inj.key(msg["k"], msg["d"])
                     elif t == "enter":
-                        if msg.get("clip"):
-                            last_clip = msg["clip"]
-                            self.p.set_clipboard(last_clip)
+                        if msg.get("clip"):  # sent inline by version 1.0 servers
+                            self.clip.handle({"t": "clip", "text": msg["clip"]})
                         inj.move(msg["x"], msg["y"])
                     elif t == "leave":
                         inj.release_all()
-                        clip = self.p.get_clipboard()
-                        if clip and clip != last_clip and len(clip) <= CLIP_LIMIT:
-                            last_clip = clip
-                            chan.send({"t": "clip", "text": clip})
-                    elif t == "ping":
-                        chan.send({"t": "pong"})
+                        link.send(self.clip.push)
+                    elif t == "ping":  # version 1.0 servers
+                        link.send({"t": "pong"})
+                    else:
+                        self.clip.handle(msg)
             except AuthError as e:
                 if not self._stop.is_set():
-                    self.log("Inloggen mislukt: %s." % e)
-            except (OSError, ValueError, KeyError):
+                    self.log("Inloggen bij %s mislukt: %s." % (name, e))
+            except (OSError, ValueError, KeyError) as e:
                 if not self._stop.is_set():
-                    self.log("Zoekt %s... (staat mouseshare daar aan?)" % self.host)
+                    if self.connected:
+                        print("verbinding verbroken: %r" % e)
+                    self.log("Zoekt %s... (staat mouseshare daar aan?)" % name)
             finally:
+                self.connected = False
                 inj.release_all()
+                self.clip.abort()
                 self._chan = None
+                if link:
+                    link.close()
                 if chan:
                     chan.close()
             self._stop.wait(2)
@@ -397,7 +450,7 @@ def main():
     s.add_argument("--invert-scroll", action="store_true", help="scrollrichting omdraaien op de client")
 
     c = sub.add_parser("client", help="op de andere computer")
-    c.add_argument("--server", required=True, help="IP-adres van de server")
+    c.add_argument("--server", default="", help="IP-adres van de server (leeg = zelf zoeken)")
 
     for p in (s, c):
         p.add_argument("--port", type=int, default=DEFAULT_PORT)

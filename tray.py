@@ -1,0 +1,128 @@
+"""Menu bar icon (Mac) / system tray icon (Windows).
+
+Callbacks may arrive on another thread (Windows); the app forwards them to
+the Tk thread itself. Every method here must be called from the Tk thread.
+"""
+
+import sys
+import threading
+
+
+def create_tray(icon_dir, on_show, on_toggle, on_quit):
+    """Returns a tray object, or None if this system has none available."""
+    try:
+        if sys.platform == "darwin":
+            return MacTray(icon_dir, on_show, on_toggle, on_quit)
+        if sys.platform == "win32":
+            return WinTray(icon_dir, on_show, on_toggle, on_quit)
+    except Exception:
+        import traceback
+        traceback.print_exc()
+    return None
+
+
+class MacTray:
+    def __init__(self, icon_dir, on_show, on_toggle, on_quit):
+        import os
+
+        import AppKit
+        from Foundation import NSObject
+
+        self.ak = AppKit
+
+        class Target(NSObject):
+            def show_(self, sender):
+                on_show()
+
+            def toggle_(self, sender):
+                on_toggle()
+
+            def quit_(self, sender):
+                on_quit()
+
+        self.target = Target.alloc().init()
+        bar = AppKit.NSStatusBar.systemStatusBar()
+        self.item = bar.statusItemWithLength_(AppKit.NSVariableStatusItemLength)
+        image = AppKit.NSImage.alloc().initWithContentsOfFile_(os.path.join(icon_dir, "menubar.png"))
+        image.setSize_((22, 22))
+        image.setTemplate_(True)  # macOS colours it for light/dark menu bars
+        self.item.button().setImage_(image)
+        self.item.button().setToolTip_("mouseshare")
+
+        menu = AppKit.NSMenu.alloc().init()
+        menu.setAutoenablesItems_(False)
+        self.status_item = self._add(menu, "Gestopt", None)
+        self.status_item.setEnabled_(False)
+        menu.addItem_(AppKit.NSMenuItem.separatorItem())
+        self._add(menu, "Instellingen tonen…", "show:")
+        self.toggle_item = self._add(menu, "Start", "toggle:")
+        menu.addItem_(AppKit.NSMenuItem.separatorItem())
+        self._add(menu, "mouseshare afsluiten", "quit:", key="q")
+        self.item.setMenu_(menu)
+
+    def _add(self, menu, title, action, key=""):
+        item = self.ak.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, action, key)
+        if action:
+            item.setTarget_(self.target)
+        menu.addItem_(item)
+        return item
+
+    def set_status(self, text, running, connected):
+        self.status_item.setTitle_(_short(text, 60))
+        self.toggle_item.setTitle_("Stop" if running else "Start")
+        self.item.button().setAppearsDisabled_(not connected)
+        self.item.button().setToolTip_("mouseshare: " + text)
+
+    def set_dock_visible(self, visible):
+        app = self.ak.NSApplication.sharedApplication()
+        app.setActivationPolicy_(
+            self.ak.NSApplicationActivationPolicyRegular if visible
+            else self.ak.NSApplicationActivationPolicyAccessory)
+        if visible:
+            app.activateIgnoringOtherApps_(True)
+
+    def stop(self):
+        self.ak.NSStatusBar.systemStatusBar().removeStatusItem_(self.item)
+
+
+class WinTray:
+    def __init__(self, icon_dir, on_show, on_toggle, on_quit):
+        import os
+
+        import pystray
+        from PIL import Image, ImageEnhance
+
+        base = Image.open(os.path.join(icon_dir, "icon.png")).convert("RGBA").resize((64, 64), Image.LANCZOS)
+        grey = ImageEnhance.Color(base).enhance(0.0)
+        grey.putalpha(base.getchannel("A").point(lambda a: a * 0.6))
+        self.images = {True: base, False: grey}
+        self.status = "Gestopt"
+        self.running = False
+        item = pystray.MenuItem
+        menu = pystray.Menu(
+            item(lambda i: _short(self.status, 60), None, enabled=False),
+            pystray.Menu.SEPARATOR,
+            item("Instellingen tonen", lambda: on_show(), default=True),
+            item(lambda i: "Stop" if self.running else "Start", lambda: on_toggle()),
+            pystray.Menu.SEPARATOR,
+            item("mouseshare afsluiten", lambda: on_quit()),
+        )
+        self.icon = pystray.Icon("mouseshare", grey, "mouseshare", menu)
+        threading.Thread(target=self.icon.run, daemon=True).start()
+
+    def set_status(self, text, running, connected):
+        self.status = text
+        self.running = running
+        self.icon.icon = self.images[connected]
+        self.icon.title = _short("mouseshare: " + text, 120)  # Windows limit is 127
+        self.icon.update_menu()
+
+    def set_dock_visible(self, visible):
+        pass  # the window shows in the taskbar by itself
+
+    def stop(self):
+        self.icon.stop()
+
+
+def _short(text, n):
+    return text if len(text) <= n else text[: n - 1] + "…"

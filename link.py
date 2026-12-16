@@ -1,0 +1,244 @@
+"""Connection plumbing shared by server and client.
+
+Link: one sender thread per connection.
+  * control messages (mouse, keys) always go first;
+  * bulk transfers (files) are sent in chunks only while no control message waits,
+    so the mouse never lags behind a file copy;
+  * a heartbeat goes out whenever the line has been quiet for HEARTBEAT seconds.
+    Both sides do this on their own, so a connection only counts as dead when
+    the other side really stopped sending (this used to drop the connection
+    after 10 s of non-stop mouse movement).
+
+ClipSync: sends the clipboard (text or files) to the other side and applies
+what comes in.
+"""
+
+import base64
+import collections
+import os
+import queue
+import shutil
+import threading
+import time
+import uuid
+
+HEARTBEAT = 1.0          # seconds of silence before sending a heartbeat
+RECV_TIMEOUT = 10.0      # seconds without anything received = connection lost
+CHUNK = 256 * 1024       # file chunk size
+FILE_LIMIT = 500 * 1024 * 1024  # max total size of copied files
+TEXT_LIMIT = 4 * 1024 * 1024
+
+
+class Link:
+    def __init__(self, chan, on_dead=None):
+        self.chan = chan
+        self.on_dead = on_dead
+        self.q = queue.Queue()
+        self.bulk = collections.deque()  # iterators yielding messages
+        self.alive = True
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def send(self, msg):
+        """msg: dict, or callable(link) run on the sender thread (may return a dict)."""
+        self.q.put(msg)
+
+    def add_bulk(self, iterator):
+        self.bulk.append(iterator)
+        self.q.put(_WAKE)
+
+    def close(self):
+        self.alive = False
+        self.q.put(None)
+
+    def _next_item(self):
+        while True:
+            try:
+                return self.q.get(timeout=0 if self.bulk else HEARTBEAT)
+            except queue.Empty:
+                pass
+            if not self.bulk:
+                return {"t": "hb"}
+            try:
+                return next(self.bulk[0])
+            except StopIteration:
+                self.bulk.popleft()
+            except Exception as e:  # e.g. a file vanished mid-transfer
+                print("Bulkoverdracht afgebroken: %s" % e)
+                self.bulk.popleft()
+
+    def _run(self):
+        try:
+            while True:
+                item = self._next_item()
+                if item is None:
+                    return
+                if item is _WAKE:
+                    continue
+                if callable(item):
+                    item = item(self)
+                    if item is None:
+                        continue
+                self.chan.send(item)
+        except Exception:
+            pass
+        finally:
+            self.alive = False
+            self.chan.close()
+            if self.on_dead:
+                self.on_dead()
+
+
+_WAKE = object()
+
+
+# ---------------------------------------------------------------- clipboard
+
+def _walk(paths):
+    """Yields (absolute path, relative path, size) for files; dirs as size None."""
+    for top in paths:
+        top = os.path.abspath(top)
+        base = os.path.dirname(top)
+        if os.path.isdir(top):
+            for root, dirs, files in os.walk(top):
+                dirs.sort()
+                yield root, os.path.relpath(root, base), None
+                for f in sorted(files):
+                    p = os.path.join(root, f)
+                    if os.path.isfile(p):
+                        yield p, os.path.relpath(p, base), os.path.getsize(p)
+        elif os.path.isfile(top):
+            yield top, os.path.basename(top), os.path.getsize(top)
+
+
+def _safe_rel(rel):
+    parts = [p for p in rel.replace("\\", "/").split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts) or ":" in parts[0]:
+        raise ValueError("ongeldige bestandsnaam: %r" % rel)
+    return os.path.join(*parts)
+
+
+class ClipSync:
+    def __init__(self, plat, recv_root, log):
+        self.p = plat
+        self.recv_root = recv_root
+        self.log = log
+        self.last_seq = None
+        self._lock = threading.Lock()
+        self._incoming = None  # transfer being received
+        _cleanup(recv_root)
+
+    # ---- outgoing (runs on the Link sender thread) ----
+    def push(self, link):
+        with self._lock:
+            seq = self.p.clipboard_seq()
+            if seq == self.last_seq:
+                return None
+            self.last_seq = seq
+        files = self.p.get_clipboard_files()
+        if files:
+            entries = list(_walk(files))
+            total = sum(e[2] or 0 for e in entries)
+            nfiles = sum(1 for e in entries if e[2] is not None)
+            if total > FILE_LIMIT:
+                self.log("Gekopieerde bestanden zijn te groot (%d MB, max %d MB): niet meegestuurd."
+                         % (total >> 20, FILE_LIMIT >> 20))
+                return None
+            link.add_bulk(self._file_stream(entries, nfiles, total))
+            return None
+        text = self.p.get_clipboard()
+        if text and len(text) <= TEXT_LIMIT:
+            return {"t": "clip", "text": text}
+        return None
+
+    def _file_stream(self, entries, nfiles, total):
+        tid = uuid.uuid4().hex[:12]
+        tops = sorted({_top(rel) for _, rel, _ in entries})
+        yield {"t": "files", "id": tid, "count": nfiles, "size": total, "tops": tops}
+        for path, rel, size in entries:
+            if size is None:
+                yield {"t": "dir", "id": tid, "path": rel}
+                continue
+            yield {"t": "file", "id": tid, "path": rel, "size": size}
+            with open(path, "rb") as f:
+                while True:
+                    data = f.read(CHUNK)
+                    if not data:
+                        break
+                    yield {"t": "chunk", "id": tid, "data": base64.b64encode(data).decode("ascii")}
+        yield {"t": "files_end", "id": tid}
+
+    # ---- incoming (runs on the receive thread) ----
+    def handle(self, msg):
+        t = msg.get("t")
+        if t == "clip":
+            text = msg.get("text") or ""
+            if text:
+                self.p.set_clipboard(text)
+                self._mark_set()
+            return True
+        if t == "files":
+            self._close_incoming()
+            folder = os.path.join(self.recv_root, time.strftime("%Y%m%d-%H%M%S-") + msg["id"])
+            os.makedirs(folder, exist_ok=True)
+            self._incoming = {"id": msg["id"], "dir": folder, "file": None,
+                              "tops": [_safe_rel(x) for x in msg.get("tops", [])]}
+            if msg.get("size", 0) > 20 * 1024 * 1024:
+                self.log("Bestanden ontvangen (%d MB)..." % (msg["size"] >> 20))
+            return True
+        inc = self._incoming
+        if t in ("dir", "file", "chunk", "files_end") and (not inc or inc["id"] != msg.get("id")):
+            return True  # leftovers of a transfer we abandoned
+        if t == "dir":
+            os.makedirs(os.path.join(inc["dir"], _safe_rel(msg["path"])), exist_ok=True)
+        elif t == "file":
+            if inc["file"]:
+                inc["file"].close()
+            path = os.path.join(inc["dir"], _safe_rel(msg["path"]))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            inc["file"] = open(path, "wb")
+        elif t == "chunk":
+            inc["file"].write(base64.b64decode(msg["data"]))
+        elif t == "files_end":
+            self._close_incoming()
+            paths = [os.path.join(inc["dir"], top) for top in inc["tops"]]
+            self.p.set_clipboard_files(paths)
+            self._mark_set()
+            n = len(paths)
+            self.log("%d %s gekopieerd: plak met %s." % (
+                n, "bestand/map" if n == 1 else "bestanden/mappen",
+                "Cmd+V" if self.p.name == "mac" else "Ctrl+V"))
+        else:
+            return False
+        return True
+
+    def _mark_set(self):
+        with self._lock:
+            self.last_seq = self.p.clipboard_seq()  # don't echo it back
+
+    def _close_incoming(self):
+        inc = self._incoming
+        if inc and inc["file"]:
+            inc["file"].close()
+            inc["file"] = None
+
+    def abort(self):
+        self._close_incoming()
+        self._incoming = None
+
+
+def _top(rel):
+    return rel.replace("\\", "/").split("/")[0]
+
+
+def _cleanup(root, max_age=24 * 3600):
+    """Removes received files older than a day."""
+    try:
+        os.makedirs(root, exist_ok=True)
+        now = time.time()
+        for name in os.listdir(root):
+            p = os.path.join(root, name)
+            if now - os.path.getmtime(p) > max_age:
+                shutil.rmtree(p, ignore_errors=True)
+    except OSError:
+        pass

@@ -22,6 +22,8 @@ rm -rf dist/mouseshare.app dist/mouseshare build/pyinstaller
 "$VENV/bin/pyinstaller" --noconfirm --clean --windowed \
     --name mouseshare \
     --icon "$PWD/assets/icon.icns" \
+    --add-data "$PWD/assets/menubar.png:assets" \
+    --add-data "$PWD/assets/icon.png:assets" \
     --osx-bundle-identifier local.mouseshare \
     --exclude-module plat_win \
     --workpath build/pyinstaller --specpath build \
@@ -32,6 +34,8 @@ PLIST=dist/mouseshare.app/Contents/Info.plist
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$PLIST"
 plutil -replace CFBundleVersion -string "$VERSION" "$PLIST"
 plutil -replace LSMinimumSystemVersion -string "11.0" "$PLIST"
+plutil -replace NSLocalNetworkUsageDescription -string \
+  "mouseshare verbindt via je thuisnetwerk met je andere computer en zoekt die automatisch." "$PLIST"
 # Ad-hoc signature (no Apple developer account). macOS ties the permissions
 # (Accessibility / Input Monitoring) to it: after a rebuild, grant them again.
 codesign --force --deep --sign - dist/mouseshare.app
