@@ -14,7 +14,7 @@ import threading
 import time
 
 APP_NAME = "mouseshare"
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 FROZEN = getattr(sys, "frozen", False)
 INSTANCE_PORT = 24851  # localhost-only: keeps the app single and lets a 2nd launch show the window
 AUTO = "Automatisch zoeken"

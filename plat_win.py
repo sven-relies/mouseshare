@@ -15,6 +15,31 @@ from keymap import NAME_TO_WIN, WIN_TO_NAME, WIN_VK_EXTENDED, WIN_VK_KEYS, WIN_V
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
+
+def session_lock_state():
+    """True/False from WTSSessionInfoEx (Windows 8+), None if Windows can't tell."""
+    try:
+        wts = ctypes.WinDLL("wtsapi32")
+    except OSError:
+        return None
+    buf = ctypes.c_void_p()
+    size = W.DWORD()
+    # WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfoEx
+    if not wts.WTSQuerySessionInformationW(None, W.DWORD(0xFFFFFFFF), 25,
+                                            ctypes.byref(buf), ctypes.byref(size)):
+        return None
+    try:
+        if size.value < 16 or ctypes.c_uint32.from_address(buf.value).value != 1:  # Level 1
+            return None
+        flags = ctypes.c_int32.from_address(buf.value + 12).value  # Data.WTSInfoExLevel1.SessionFlags
+    finally:
+        wts.WTSFreeMemory(buf)
+    if flags == 0:   # WTS_SESSIONSTATE_LOCK
+        return True
+    if flags == 1:   # WTS_SESSIONSTATE_UNLOCK
+        return False
+    return None
+
 ULONG_PTR = ctypes.c_size_t
 LRESULT = ctypes.c_ssize_t
 
@@ -314,7 +339,11 @@ class WinPlatform:
 
     # ---- lock / wake ----
     def is_locked(self):
-        # The lock screen runs on another desktop: then the input desktop can't be switched to.
+        # Ask Windows whether the session is locked. Not "is the input on another
+        # desktop": a UAC prompt is on another (secure) desktop too, and is no lock.
+        state = session_lock_state()
+        if state is not None:
+            return state
         desk = user32.OpenInputDesktop(0, False, 0x0100)  # DESKTOP_SWITCHDESKTOP
         if not desk:
             return True

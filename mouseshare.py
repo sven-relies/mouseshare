@@ -527,7 +527,7 @@ class Client:
                         link.send(self.clip.push)
                     elif t == "ping":  # version 1.0 servers
                         link.send({"t": "pong"})
-                    elif not self.session.handle(msg):
+                    elif not self.session.handle(msg, source=link):
                         self.clip.handle(msg)
             except AuthError as e:
                 if not self._stop.is_set():

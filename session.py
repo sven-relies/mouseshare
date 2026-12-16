@@ -13,7 +13,7 @@ import threading
 import time
 
 POLL = 1.5
-ECHO_GUARD = 10.0  # after locking because the other side asked, don't send our own lock back
+ASKED_TIMEOUT = 60.0  # a lock we were asked for that never showed up is forgotten after this
 
 
 class SessionSync:
@@ -23,7 +23,9 @@ class SessionSync:
         self.enabled = enabled
         self.on_local_change = on_local_change
         self.links = []
-        self._ignore_lock_until = 0.0
+        # Locked because another computer asked: that lock must never be sent
+        # back, however long the screen takes to report it. Cleared on unlock.
+        self._asked_at = None
         self._stop = threading.Event()
         if hasattr(plat, "is_locked"):
             threading.Thread(target=self._run, daemon=True).start()
@@ -53,14 +55,19 @@ class SessionSync:
         was = self._locked()
         while not self._stop.wait(POLL):
             locked = self._locked()
+            asked = self._asked_at is not None
+            if asked and not locked and time.time() - self._asked_at > ASKED_TIMEOUT:
+                self._asked_at = asked = None
             if locked == was:
                 continue
             was = locked
+            if not locked:
+                self._asked_at = None
             if self.on_local_change:
                 self.on_local_change(locked)
             if not self.enabled:
                 continue
-            if locked and time.time() > self._ignore_lock_until:
+            if locked and not asked:
                 self._send({"t": "lock"})
             elif not locked:
                 self._send({"t": "wake"})
@@ -71,9 +78,9 @@ class SessionSync:
         t = msg.get("t")
         if t == "lock":
             if self.enabled:
-                self._ignore_lock_until = time.time() + ECHO_GUARD
                 self._send(msg, skip=source)
                 if not self._locked():
+                    self._asked_at = time.time()
                     self.log("Een andere computer is vergrendeld: deze ook.")
                     self.p.lock_screen()
             return True

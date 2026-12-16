@@ -467,8 +467,42 @@ class Discovery(unittest.TestCase):
             finder.stop()
 
 
+class LockSync(unittest.TestCase):
+    def setUp(self):
+        self.saved = sessionmod.POLL
+        sessionmod.POLL = 0.02
+        self.addCleanup(setattr, sessionmod, "POLL", self.saved)
+
+    def test_slow_lock_is_not_sent_back(self):
+        # Regression: a computer that reported its lock only after 10 seconds
+        # sent it back, and then the computer that started it locked as well.
+        p = FakePlat()
+        p.lock_screen = lambda: None  # the screen reports the lock late
+        sync = sessionmod.SessionSync(p, lambda m: None)
+        self.addCleanup(sync.stop)
+        link = RecordingLink()
+        sync.attach(link)
+        sync.handle({"t": "lock"}, source=link)  # as the client does: never back to the sender
+        time.sleep(0.2)
+        p.locked = True
+        time.sleep(0.2)
+        self.assertNotIn({"t": "lock"}, link.msgs)
+        p.locked = False      # unlocked by hand: the other side wakes up
+        time.sleep(0.2)
+        self.assertIn({"t": "wake"}, link.msgs)
+        p.locked = True       # and a lock of your own is sent again
+        time.sleep(0.2)
+        self.assertIn({"t": "lock"}, link.msgs)
+
+
 @unittest.skipUnless(sys.platform == "win32", "Windows only")
 class WindowsClipboard(unittest.TestCase):
+    def test_lock_state_is_readable(self):
+        # the CI session is unlocked; a UAC prompt is no lock either
+        from plat_win import WinPlatform, session_lock_state
+        self.assertIn(session_lock_state(), (False, None))
+        self.assertFalse(WinPlatform().is_locked())
+
     def test_text_and_files(self):
         from plat_win import WinPlatform
         p = WinPlatform()
