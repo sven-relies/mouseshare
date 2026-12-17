@@ -14,7 +14,7 @@ import threading
 import time
 
 APP_NAME = "mouseshare"
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 HOMEPAGE = "https://github.com/sven-relies/mouseshare"
 FROZEN = getattr(sys, "frozen", False)
 INSTANCE_PORT = 24851  # localhost-only: keeps the app single and lets a 2nd launch show the window
@@ -60,6 +60,7 @@ import tkinter as tk  # noqa: E402
 from tkinter import messagebox, ttk  # noqa: E402
 
 import elevate  # noqa: E402
+import highlight  # noqa: E402
 import i18n  # noqa: E402
 import updater  # noqa: E402
 from discovery import Finder, computer_name  # noqa: E402
@@ -75,7 +76,7 @@ EDGE_KEYS = ("right", "left", "top", "bottom")
 DEFAULTS = {"role": "server", "edge": "right", "host": "", "server_name": "", "swap": True,
             "invert_scroll": False, "hide_cursor": True, "key": "", "port": DEFAULT_PORT,
             "auto_update": True, "notifications": True, "lock_sync": True,
-            "layout": {}, "language": "auto"}
+            "layout": {}, "language": "auto", "highlight": True}
 UPDATE_EVERY_MS = 6 * 3600 * 1000
 LANGUAGES = (("auto", "Automatisch"), ("nl", "Nederlands"), ("en", "English"))
 
@@ -250,6 +251,7 @@ class App:
         self.drag = None
         self.updating = False
         self._last_drawn = None
+        self.ring = None  # created on first use
 
         root.title(APP_NAME)
         root.resizable(False, False)
@@ -465,6 +467,11 @@ class App:
             w.grid(row=row, column=0, columnspan=2, sticky="w")
             self.inputs.append(w)
             row += 1
+        self.highlight = tk.BooleanVar(value=c["highlight"])
+        ttk.Checkbutton(p, text=T("Muis laten oplichten als hij op een ander scherm aankomt"),
+                        variable=self.highlight, command=self._on_highlight).grid(
+            row=row, column=0, columnspan=2, sticky="w")
+        row += 1
 
         section(T("Algemeen"))
         self.lock_sync = tk.BooleanVar(value=c["lock_sync"])
@@ -578,6 +585,18 @@ class App:
     def _on_auto_update(self):
         self.cfg["auto_update"] = self.auto_update.get()
         save_config(self.cfg)
+
+    def _on_highlight(self):
+        self.cfg["highlight"] = self.highlight.get()
+        save_config(self.cfg)
+        if self.cfg["highlight"]:
+            self.show_ring()  # a preview
+
+    def show_ring(self):
+        if self.ring is None:
+            self.ring = highlight.create(self.root) or False
+        if self.ring:
+            self.ring.show()
 
     def _on_general(self):
         self.cfg["notifications"] = self.notifications.get()
@@ -798,6 +817,9 @@ class App:
                     if self.cfg["role"] == "client" and not self.cfg["host"] and name != self.cfg["server_name"]:
                         self.cfg["server_name"] = name  # remember it, so a new IP address is no problem
                         save_config(self.cfg)
+                elif kind == "arrive":
+                    if self.cfg.get("highlight", True):
+                        self.show_ring()
                 elif kind == "layout":
                     self.cfg["layout"] = data
                     save_config(self.cfg)
@@ -837,7 +859,7 @@ class App:
             self.connected = bool(peers)
             self._refresh_state()
         self._draw_layout()
-        self.root.after(100, self._poll)
+        self.root.after(30, self._poll)  # short: the arrival ring should appear right away
 
     def _maybe_notify_lost(self, name):
         if self.engine and name not in self.peers and name in self.told:
@@ -1060,13 +1082,15 @@ class App:
             self.engine = Server(self.plat, c["edge"], key, c["port"], swap=c["swap"],
                                  invert_scroll=c["invert_scroll"], log=self.log, recv_dir=RECV_DIR,
                                  lock_sync=c["lock_sync"], layout=c["layout"],
-                                 on_layout=lambda lay: self.events.put(("layout", lay)))
+                                 on_layout=lambda lay: self.events.put(("layout", lay)),
+                                 on_arrive=lambda: self.events.put(("arrive", None)))
         else:
             if self.finder is None and not c["host"]:
                 self.finder = Finder()
             self.engine = Client(self.plat, c["host"], c["port"], key, log=self.log,
                                  server_name=c["server_name"] or None, recv_dir=RECV_DIR,
                                  finder=self.finder, lock_sync=c["lock_sync"],
+                                 on_arrive=lambda: self.events.put(("arrive", None)),
                                  on_connected=lambda n, ip: self.events.put(("connected", (n, ip))))
             self.log(T("Zoekt %s...") % (c["host"] or c["server_name"] or T("de computer met de muis")))
         engine = self.engine
@@ -1115,6 +1139,8 @@ class App:
             self.quit()
 
     def quit(self):
+        if self.ring and hasattr(self.ring, "stop"):
+            self.ring.stop()
         self.stop(wait=True)
         if self.tray:
             self.tray.stop()
@@ -1171,6 +1197,11 @@ def windows_elevated_handoff(lock):
 
 
 def main():
+    if sys.platform == "win32":
+        import plat_win  # noqa: F401  (sets DPI awareness: must happen before the first window)
+    if "--ring-helper" in sys.argv:  # Mac: draws the arrival ring (see highlight.py)
+        highlight.run_mac_helper()
+        return
     if "--install-task" in sys.argv:  # the installer, or the app through UAC
         ok, msg = elevate.install_task()
         print("beheertaak aanmaken:", "gelukt" if ok else "mislukt", msg)
@@ -1196,6 +1227,18 @@ def main():
                 print("schermafbeelding:", path)
             except Exception as e:
                 print("schermafbeelding mislukt: %r" % e)
+            if sys.platform != "darwin":  # the arrival ring, mid-animation
+                try:
+                    root.event_generate("<Motion>", warp=True, x=40, y=40)
+                    ring = highlight.create(root)
+                    ring.show()
+                    for _ in range(8):
+                        root.update()
+                        time.sleep(0.016)
+                    px, py = root.winfo_pointerxy()
+                    ImageGrab.grab((px - 90, py - 90, px + 90, py + 90)).save(path.replace(".png", "-ring.png"))
+                except Exception as e:
+                    print("ring-schermafbeelding mislukt: %r" % e)
         tray = create_tray(resource_dir(), lambda: None, lambda: None, lambda: None)
         print("tray:", type(tray).__name__ if tray else "GEEN")
         if tray:

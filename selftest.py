@@ -386,6 +386,15 @@ class Live(unittest.TestCase):
             time.sleep(0.02)
         self.fail("timed out")
 
+    def test_arrival_is_reported_on_both_sides(self):
+        arrived = []
+        self.cli.on_arrive = lambda: arrived.append("client")
+        self.srv.on_arrive = lambda: arrived.append("server")
+        self.srv.on_move(1439, 450, 5, 0)      # onto the client
+        self.wait(lambda: arrived == ["client"])
+        self.srv.on_move(0, 0, -100, 0)        # back onto the server
+        self.assertEqual(arrived, ["client", "server"])
+
     def test_input_reaches_client(self):
         s = self.srv
         s.on_move(1439, 450, 5, 0)
@@ -574,6 +583,63 @@ class LockSync(unittest.TestCase):
         p.locked = True       # and a lock of your own is sent again
         time.sleep(0.2)
         self.assertIn({"t": "lock"}, link.msgs)
+
+
+class ArrivalRing(unittest.TestCase):
+    """The ring must show, disappear again, and never take the focus."""
+
+    def setUp(self):
+        import tkinter as tk
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as e:
+            self.skipTest("no display: %s" % e)
+        self.root.withdraw()
+        self.addCleanup(self.root.destroy)
+
+    def pump(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            self.root.update()
+            time.sleep(0.01)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Mac only")
+    def test_mac_helper(self):
+        import highlight
+        ring = highlight.create(self.root)
+        ring.show()
+        self.pump(1.0)
+        self.assertIsNone(ring.proc.poll())  # helper is running
+        ring.show()
+        self.pump(0.2)
+        ring.stop()
+        ring.proc.wait(5)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_windows_ring(self):
+        import ctypes
+        import highlight
+        u = ctypes.windll.user32
+        ring = highlight.create(self.root)
+        self.assertIsInstance(ring, highlight.WinRing)
+        fg = u.GetForegroundWindow()
+        ring.show()
+        self.pump(0.1)
+        self.assertTrue(u.IsWindowVisible(ring.hwnd))
+        self.assertEqual(u.GetForegroundWindow(), fg)  # focus stays where it was
+        self.pump(0.8)
+        self.assertFalse(u.IsWindowVisible(ring.hwnd))
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.environ.get("DISPLAY"), "Linux with X11 only")
+    def test_linux_ring(self):
+        import highlight
+        ring = highlight.create(self.root)
+        self.assertIsInstance(ring, highlight.LinuxRing)
+        ring.show()
+        self.pump(0.1)
+        self.assertEqual(ring.top.state(), "normal")
+        self.pump(0.8)
+        self.assertEqual(ring.top.state(), "withdrawn")
 
 
 class Translations(unittest.TestCase):

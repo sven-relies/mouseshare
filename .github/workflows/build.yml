@@ -43,7 +43,7 @@ jobs:
         if: always()
         with:
           name: screenshot-windows
-          path: dist/screenshot-windows.png
+          path: dist/screenshot-windows*.png
           if-no-files-found: ignore
 
   linux:
@@ -73,7 +73,7 @@ jobs:
         if: always()
         with:
           name: screenshot-linux
-          path: dist/screenshot-linux.png
+          path: dist/screenshot-linux*.png
           if-no-files-found: ignore
 
   mac:

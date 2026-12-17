@@ -111,6 +111,7 @@ EN = {
     "Muis op deze computer verbergen als je op een andere werkt":
         "Hide the mouse on this computer while you work on another",
     "Algemeen": "General",
+    "Muis laten oplichten als hij op een ander scherm aankomt": "Highlight the mouse when it arrives on another screen",
     "Samen vergrendelen en wakker worden": "Lock and wake together",
     "Meldingen tonen (verbonden, verbinding kwijt, updates)":
         "Show notifications (connected, connection lost, updates)",

@@ -123,13 +123,15 @@ class Server:
     """
 
     def __init__(self, plat, edge, key, port, swap=True, invert_scroll=False, log=print,
-                 recv_dir=None, discoverable=True, lock_sync=True, layout=None, on_layout=None):
+                 recv_dir=None, discoverable=True, lock_sync=True, layout=None, on_layout=None,
+                 on_arrive=None):
         self.p = plat
         self.log = log
         self._stop = threading.Event()
         self.edge = edge  # default edge for a computer without a place yet
         self.layout = dict(layout or {})
         self.on_layout = on_layout
+        self.on_arrive = on_arrive  # called when the cursor comes back to this screen
         self.key = key
         self.port = port
         self.swap = swap
@@ -351,6 +353,8 @@ class Server:
         self.p.unfreeze_cursor(sx, sy)
         if notify and peer:
             peer.link.send({"t": "leave"})
+            if self.on_arrive:
+                self.on_arrive()
 
     def _ordered_peers(self):
         return sorted(self.peers.values(), key=lambda p: EDGE_ORDER.index(p.edge))
@@ -448,7 +452,7 @@ class Client:
     """host="" means: find the server on the network (prefer server_name)."""
 
     def __init__(self, plat, host, port, key, log=print, server_name=None, recv_dir=None,
-                 on_connected=None, finder=None, lock_sync=True, name=None):
+                 on_connected=None, finder=None, lock_sync=True, name=None, on_arrive=None):
         self.p = plat
         self.host = (host or "").strip()
         self.port = port
@@ -466,6 +470,7 @@ class Client:
         self.connected = False
         self.peer_name = None
         self.name = name  # how the server knows us (default: this computer's name)
+        self.on_arrive = on_arrive  # called when the cursor arrives on this screen
 
     def peer_names(self):
         return [self.peer_name] if self.connected and self.peer_name else []
@@ -555,6 +560,8 @@ class Client:
                         if msg.get("clip"):  # sent inline by version 1.0 servers
                             self.clip.handle({"t": "clip", "text": msg["clip"]})
                         inj.move(msg["x"], msg["y"])
+                        if self.on_arrive:
+                            self.on_arrive()
                     elif t == "leave":
                         inj.release_all()
                         link.send(self.clip.push)
