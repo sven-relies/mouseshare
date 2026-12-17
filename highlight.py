@@ -248,8 +248,13 @@ class WinRing(_TkRing):
 
 
 class LinuxRing(_TkRing):
+    """Without a compositor X11 has no see-through windows: the window is plain
+    blue and its shape (an X SHAPE mask) is the ring. Nothing is drawn on it, so
+    the shape and the picture can never be out of step."""
+
     def __init__(self, root):
         super().__init__(root)
+        self.canvas.configure(bg=self.color)
         from Xlib import display
         from Xlib.ext import shape  # noqa: F401  (registers the SHAPE methods)
         self.d = display.Display()
@@ -269,7 +274,7 @@ class LinuxRing(_TkRing):
         gc = mask.create_gc(foreground=0, background=0)
         mask.fill_rectangle(gc, 0, 0, SIZE, SIZE)
         if radius:
-            gc.change(foreground=1, line_width=WIDTH + 4)
+            gc.change(foreground=1, line_width=WIDTH + 2)
             r = int(radius)
             c = SIZE // 2
             mask.arc(gc, c - r, c - r, 2 * r, 2 * r, 0, 360 * 64)
@@ -284,14 +289,12 @@ class LinuxRing(_TkRing):
         self.top.geometry("%dx%d+%d+%d" % (SIZE, SIZE, x - SIZE // 2, y - SIZE // 2))
 
     def _open(self):
-        self._draw(R_START)
         self._move()
         self.top.deiconify()
         self.top.update_idletasks()
         self._shape(R_START)
 
     def _frame(self, radius, alpha):
-        self._draw(radius)
         self._move()
         self._shape(radius)
 
