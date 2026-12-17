@@ -73,7 +73,8 @@ def parse_version(text):
 
 def asset_suffix():
     if sys.platform == "darwin":
-        return "-mac.dmg"
+        import platform
+        return "-mac-intel.dmg" if platform.machine() == "x86_64" else "-mac.dmg"
     if sys.platform == "win32":
         return "-windows-setup.exe"
     return "-linux-amd64.deb"

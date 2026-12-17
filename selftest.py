@@ -1237,6 +1237,17 @@ class Updater(unittest.TestCase):
         self.assertEqual(v("v1.2"), (1, 2, 0))
         self.assertGreater(v("v1.2.0"), v("1.1.0"))
 
+    def test_mac_installer_matches_the_processor(self):
+        import platform
+        from unittest import mock
+        import updater
+        with mock.patch.object(sys, "platform", "darwin"):
+            with mock.patch.object(platform, "machine", return_value="x86_64"):
+                self.assertEqual(updater.asset_suffix(), "-mac-intel.dmg")
+            with mock.patch.object(platform, "machine", return_value="arm64"):
+                self.assertEqual(updater.asset_suffix(), "-mac.dmg")
+        self.assertFalse("mouseshare-1.7.0-mac-intel.dmg".endswith("-mac.dmg"))
+
 
 class Keymap(unittest.TestCase):
     def test_tables_are_unique(self):

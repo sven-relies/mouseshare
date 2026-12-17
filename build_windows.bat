@@ -27,6 +27,8 @@ echo ==^> Tests
 
 echo ==^> App bouwen
 if exist dist\mouseshare rmdir /s /q dist\mouseshare
+rem cryptography uses the stable ABI: its _rust.pyd needs python3.dll next to python313.dll
+for /f "delims=" %%i in ('%VENV%\Scripts\python -c "import sys,os;print(os.path.join(sys.base_prefix,'python3.dll'))"') do set PY3DLL=%%i
 %VENV%\Scripts\pyinstaller --noconfirm --clean --windowed ^
   --name mouseshare ^
   --icon "%CD%\assets\icon.ico" ^
@@ -34,6 +36,8 @@ if exist dist\mouseshare rmdir /s /q dist\mouseshare
   --add-data "%CD%\assets\icon.png;assets" ^
   --hidden-import pystray._win32 ^
   --collect-data sv_ttk ^
+  --add-binary "%PY3DLL%;." ^
+  --hidden-import cryptography.hazmat.bindings._rust ^
   --exclude-module plat_mac --exclude-module plat_linux --exclude-module Quartz ^
   --workpath build\pyinstaller --specpath build --distpath dist ^
   app.py || goto :fail
