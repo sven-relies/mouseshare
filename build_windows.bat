@@ -7,8 +7,9 @@ cd /d "%~dp0"
 for /f "tokens=3 delims= " %%v in ('findstr /b /c:"VERSION = " app.py') do set VERSION=%%~v
 echo ==^> mouseshare %VERSION% bouwen
 
-set PY=
-where py >nul 2>nul && set PY=py -3
+rem MS_PYTHON: a fixed Python (the build server sets it, so tests and build use the same one)
+set "PY=%MS_PYTHON%"
+if not defined PY where py >nul 2>nul && set PY=py -3
 if not defined PY where python >nul 2>nul && set PY=python
 if not defined PY (
   echo Python niet gevonden. Installeer Python 3 van https://www.python.org en vink "Add to PATH" aan.

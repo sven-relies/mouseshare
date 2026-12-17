@@ -31,6 +31,8 @@ jobs:
         shell: cmd
         env:
           CI: "1"
+        env:
+          MS_PYTHON: python
         run: build_windows.bat
       - name: Show app log
         if: always()
