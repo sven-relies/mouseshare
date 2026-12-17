@@ -113,16 +113,38 @@ def _walk(paths):
             yield top, os.path.basename(top), os.path.getsize(top)
 
 
+_RESERVED = {"con", "prn", "aux", "nul"} | {"com%d" % i for i in range(10)} | {"lpt%d" % i for i in range(10)}
+
+
 def _safe_rel(rel):
+    """A relative path from the other computer, made safe to join to our folder:
+    no "..", no drive letters or streams (":"), no reserved Windows names."""
+    if not isinstance(rel, str) or len(rel) > 1024 or "\x00" in rel:
+        raise ValueError("ongeldige bestandsnaam")
     parts = [p for p in rel.replace("\\", "/").split("/") if p not in ("", ".")]
-    if not parts or any(p == ".." for p in parts) or ":" in parts[0]:
+    if not parts or len(parts) > 64:
         raise ValueError("ongeldige bestandsnaam: %r" % rel)
+    for p in parts:
+        if p == ".." or ":" in p or p.split(".")[0].strip().lower() in _RESERVED \
+                or p != p.rstrip(" .") or any(ord(c) < 32 for c in p):
+            raise ValueError("ongeldige bestandsnaam: %r" % rel)
     return os.path.join(*parts)
 
 
+def _inside(folder, path):
+    """path must stay inside folder (also after resolving symbolic links)."""
+    root = os.path.realpath(folder)
+    full = os.path.realpath(path)
+    if os.path.commonpath([root, full]) != root:
+        raise ValueError("bestand buiten de ontvangstmap")
+    return path
+
+
 class ClipSync:
-    def __init__(self, plat, recv_root, log):
+    def __init__(self, plat, recv_root, log, allow_clip=True, allow_files=True):
         self.p = plat
+        self.allow_clip = allow_clip    # text and images, both ways
+        self.allow_files = allow_files  # files and folders, both ways
         self.recv_root = recv_root
         self.log = log
         self.last_seq = None
@@ -137,8 +159,10 @@ class ClipSync:
             if seq == self.last_seq:
                 return None
             self.last_seq = seq
-        files = self.p.get_clipboard_files()
+        files = self.p.get_clipboard_files() if (self.allow_files or self.allow_clip) else None
         if files:
+            if not self.allow_files:
+                return None
             entries = list(_walk(files))
             total = sum(e[2] or 0 for e in entries)
             nfiles = sum(1 for e in entries if e[2] is not None)
@@ -147,6 +171,8 @@ class ClipSync:
                          % (total >> 20, FILE_LIMIT >> 20))
                 return None
             link.add_bulk(self._file_stream(entries, nfiles, total))
+            return None
+        if not self.allow_clip:
             return None
         text = self.p.get_clipboard()
         if text and len(text) > TEXT_LIMIT:
@@ -185,19 +211,40 @@ class ClipSync:
 
     # ---- incoming (runs on the receive thread) ----
     def handle(self, msg):
+        try:
+            return self._handle(msg)
+        except (ValueError, TypeError, KeyError, OSError) as e:
+            # a bad name or a full disk stops this transfer, not the connection
+            inc = self._incoming
+            self.abort()
+            if inc and inc.get("kind") == "files":
+                shutil.rmtree(inc["dir"], ignore_errors=True)
+            self.log(T("Overdracht gestopt: %s") % e)
+            return True
+
+    def _handle(self, msg):
         t = msg.get("t")
+        if t in ("clip", "image") and not self.allow_clip or t == "files" and not self.allow_files:
+            self._incoming = None  # not allowed for this computer: ignore it and what follows
+            return True
         if t == "clip":
             text = msg.get("text") or ""
-            if text:
+            if isinstance(text, str) and len(text) <= TEXT_LIMIT and text:
                 self.p.set_clipboard(text)
                 self._mark_set()
             return True
         if t == "files":
             self._close_incoming()
-            folder = os.path.join(self.recv_root, time.strftime("%Y%m%d-%H%M%S-") + msg["id"])
+            size = msg.get("size", 0)
+            tid = str(msg.get("id", ""))
+            if not isinstance(size, int) or size < 0 or size > FILE_LIMIT or not tid.isalnum():
+                self._incoming = None
+                self.log(T("Bestanden geweigerd: te groot of ongeldig."))
+                return True
+            folder = os.path.join(self.recv_root, time.strftime("%Y%m%d-%H%M%S-") + tid[:32])
             os.makedirs(folder, exist_ok=True)
             self._incoming = {"id": msg["id"], "kind": "files", "dir": folder, "file": None,
-                              "tops": [_safe_rel(x) for x in msg.get("tops", [])]}
+                              "left": size, "tops": [_safe_rel(x) for x in msg.get("tops", [])][:10000]}
             if msg.get("size", 0) > 20 * 1024 * 1024:
                 self.log(T("Bestanden ontvangen (%d MB)...") % (msg["size"] >> 20))
             return True
@@ -213,13 +260,13 @@ class ClipSync:
         if t in ("dir", "file", "chunk", "files_end", "image_end") and (not inc or inc["id"] != msg.get("id")):
             return True  # leftovers of a transfer we abandoned
         if t == "dir":
-            os.makedirs(os.path.join(inc["dir"], _safe_rel(msg["path"])), exist_ok=True)
+            os.makedirs(_inside(inc["dir"], os.path.join(inc["dir"], _safe_rel(msg["path"]))), exist_ok=True)
         elif t == "file":
             if inc["file"]:
                 inc["file"].close()
-            path = os.path.join(inc["dir"], _safe_rel(msg["path"]))
+            path = _inside(inc["dir"], os.path.join(inc["dir"], _safe_rel(msg["path"])))
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            inc["file"] = open(path, "wb")
+            inc["file"] = open(path, "xb")  # never overwrite
         elif t == "chunk":
             data = base64.b64decode(msg["data"])
             if inc["kind"] == "image":
@@ -228,6 +275,12 @@ class ClipSync:
                     return True
                 inc["buf"] += data
             elif inc["file"]:
+                inc["left"] -= len(data)
+                if inc["left"] < 0:  # more than announced: stop and throw it away
+                    self.abort()
+                    shutil.rmtree(inc["dir"], ignore_errors=True)
+                    self.log(T("Bestanden geweigerd: te groot of ongeldig."))
+                    return True
                 inc["file"].write(data)
         elif t == "image_end":
             self._incoming = None
