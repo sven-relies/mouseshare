@@ -15,6 +15,11 @@ import link as linkmod
 import session as sessionmod
 import mouseshare
 from mouseshare import Client, Server
+# The geometry tests below check exact positions and instant switching; the
+# anti-bounce margins (AntiBounce) are tested separately with their real values.
+REAL_INSET, REAL_GRACE = mouseshare.ENTRY_INSET, mouseshare.SWITCH_GRACE
+mouseshare.ENTRY_INSET, mouseshare.RETURN_INSET, mouseshare.SWITCH_GRACE = 0, 2, 0
+
 import net
 from net import AuthError, make_security
 
@@ -207,6 +212,47 @@ class Switching(unittest.TestCase):
             for _ in range(3):
                 s.on_move(x, y, back[0], back[1])
             self.assertFalse(s.remote, edge)
+
+
+class AntiBounce(unittest.TestCase):
+    """Pushing against an edge jitters: that must not throw the cursor back."""
+
+    def setUp(self):
+        mouseshare.ENTRY_INSET, mouseshare.RETURN_INSET, mouseshare.SWITCH_GRACE = REAL_INSET, REAL_INSET, REAL_GRACE
+        self.addCleanup(setattr, mouseshare, "RETURN_INSET", 2)
+        self.addCleanup(setattr, mouseshare, "ENTRY_INSET", 0)
+        self.addCleanup(setattr, mouseshare, "SWITCH_GRACE", 0)
+        self.s = Server(FakePlat("windows", (0, 0, 2560, 1440)), "left", b"k" * 32, 0,
+                        recv_dir=tempfile.mkdtemp())
+        self.peer = add_peer(self.s, "imac", "left", (0, 0, 2560, 1440))
+
+    def test_jitter_after_arriving_does_not_switch_back(self):
+        s = self.s
+        s.on_move(0, 700, -4, 0)
+        self.assertIs(s.active, self.peer)
+        self.assertEqual(s.vx, 2560 - 1 - REAL_INSET)  # a few pixels inside the iMac screen
+        for dx in (1, 2, -1, 1):  # trembling hand right after the switch
+            s.on_move(0, 700, dx, 0)
+        self.assertIs(s.active, self.peer)
+
+    def test_going_back_on_purpose_still_works(self):
+        s = self.s
+        s.on_move(0, 700, -4, 0)
+        time.sleep(REAL_GRACE + 0.05)
+        s.on_move(0, 700, 40, 0)
+        self.assertIsNone(s.active)
+
+    def test_no_bounce_back_right_after_returning(self):
+        s = self.s
+        s.on_move(0, 700, -4, 0)
+        time.sleep(REAL_GRACE + 0.05)
+        s.on_move(0, 700, 40, 0)  # back on the pc
+        self.assertIsNone(s.active)
+        s.on_move(0, 700, -1, 0)  # jitter at the edge right after returning
+        self.assertIsNone(s.active)
+        time.sleep(REAL_GRACE + 0.05)
+        s.on_move(0, 700, -3, 0)  # pushing left on purpose: to the iMac again
+        self.assertIs(s.active, self.peer)
 
 
 class Geometry(unittest.TestCase):
