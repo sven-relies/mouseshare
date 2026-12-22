@@ -4,15 +4,15 @@
 Server = de computer waar de muis en het toetsenbord aan vastzitten.
 Client = de andere computer.
 
-    python3 mouseshare.py server --edge right --password <geheim>
-    python  mouseshare.py client [--server <ip>] --password <geheim>
+    python3 mouseshare.py server --edge right
+    python  mouseshare.py client [--server <ip>]
 
-Zonder --server zoekt de client de server zelf op het netwerk.
+Zonder --server zoekt de client de server zelf op het netwerk. De eerste keer
+toont de client een koppelcode die je op de server intypt.
 Sneltoets Ctrl+Alt+Shift+L (op de server-toetsen) wisselt direct van scherm.
 """
 
 import argparse
-import getpass
 import os
 import socket
 import sys
@@ -22,11 +22,12 @@ import time
 
 import geometry as geo
 import link as linkmod
+import net
 from discovery import Beacon, Finder
 from keymap import CMD_CTRL_SWAP
 from link import ClipSync, Link
 from session import SessionSync
-from net import DEFAULT_PORT, AuthError, Channel, client_handshake, derive_key, server_handshake
+from net import DEFAULT_PORT, AuthError, OldVersionError, client_connect, server_accept
 from i18n import T
 
 OS_NAMES = {"mac": "Mac", "windows": "Windows", "linux": "Linux"}
@@ -105,8 +106,11 @@ def local_ip():
 class Peer:
     """One connected computer that this server controls."""
 
-    def __init__(self, name, ip, os_name, chan, link, bounds, keymap, edge, clip, screens=None):
+    def __init__(self, name, ip, os_name, chan, link, bounds, keymap, edge, clip, screens=None,
+                 fp=None, perms=None):
         self.name, self.ip, self.os = name, ip, os_name
+        self.fp = fp            # certificate fingerprint (hex) of this computer
+        self.perms = perms or {}  # what it may do, as it was when it connected
         self.chan, self.link = chan, link
         self.screens = screens or [bounds]  # one rectangle per monitor
         self.cb = geo.bbox(self.screens)
@@ -128,7 +132,7 @@ class Server:
     edge) is called when a computer gets an edge, so the app can remember it.
     """
 
-    def __init__(self, plat, edge, key, port, swap=True, invert_scroll=False, log=print,
+    def __init__(self, plat, edge, sec, port, swap=True, invert_scroll=False, log=print,
                  recv_dir=None, discoverable=True, lock_sync=True, layout=None, on_layout=None,
                  on_arrive=None):
         self.p = plat
@@ -138,7 +142,7 @@ class Server:
         self.layout = dict(layout or {})
         self.on_layout = on_layout
         self.on_arrive = on_arrive  # called when the cursor comes back to this screen
-        self.key = key
+        self.sec = sec  # net.Security: our identity and the computers we trust
         self.port = port
         self.swap = swap
         self.invert_scroll = invert_scroll
@@ -179,6 +183,7 @@ class Server:
             srv.close()
             raise
         beacon = Beacon(self.port, self.p.name) if self.discoverable else None
+        self.sec.trust.listeners.append(self._trust_changed)
         self.session = SessionSync(self.p, self.log, self.lock_sync, on_local_change=self._on_local_lock,
                                    share_lock=lambda: self.active is None)
         try:
@@ -191,6 +196,8 @@ class Server:
                 conn.settimeout(None)
                 threading.Thread(target=self._serve, args=(conn, addr), daemon=True).start()
         finally:
+            if self._trust_changed in self.sec.trust.listeners:
+                self.sec.trust.listeners.remove(self._trust_changed)
             if beacon:
                 beacon.stop()
             self.session.stop()
@@ -202,6 +209,24 @@ class Server:
 
     def stop(self):
         self._stop.set()
+
+    def disconnect_all(self):
+        """Emergency stop: drop every connection right now (they may reconnect if trusted)."""
+        with self.lock:
+            for peer in list(self.peers.values()):
+                self._drop_locked(peer)
+
+    def _trust_changed(self, fp):
+        """A computer was removed, blocked or got other permissions: drop its
+        connection, so it can only come back with what it is allowed now."""
+        if fp is None:
+            return
+        dev = self.sec.trust.get(fp)
+        with self.lock:
+            for peer in list(self.peers.values()):
+                if peer.fp == fp and (not dev or dev["perms"] != peer.perms):
+                    self.log(T("Verbinding met %s verbroken: rechten gewijzigd of apparaat verwijderd.") % peer.name)
+                    self._drop_locked(peer)
 
     @property
     def connected(self):
@@ -244,18 +269,25 @@ class Server:
             self.on_layout(dict(self.layout))
 
     def _serve(self, conn, addr):
-        conn.settimeout(10)
-        chan = Channel(conn)
+        chan = None
         try:
-            info = server_handshake(chan, self.key, {"os": self.p.name})
-            bounds = [int(v) for v in info["bounds"]]
+            from discovery import computer_name
+            chan, info, fp = server_accept(conn, self.sec, {"os": self.p.name, "name": computer_name()},
+                                           addr[0])
+            bounds = [int(v) for v in info["bounds"]][:4]
+            if len(bounds) != 4:
+                raise ValueError("ongeldige schermmaten")
             screens = _valid_screens(info.get("screens"))
         except Exception as e:
+            if not isinstance(e, (AuthError, ValueError, KeyError, TypeError)):
+                e = T("verbinding mislukt (%s)") % e.__class__.__name__
             self.log(T("Verbinding van %s geweigerd: %s") % (addr[0], T(str(e))))
-            chan.close()
+            (chan or conn).close()
             return
         conn.settimeout(linkmod.RECV_TIMEOUT)
-        name = info.get("name") or addr[0]
+        chan.max_frame = net.MAX_FRAME
+        perms = (self.sec.trust.get(fp) or {}).get("perms") or {}
+        name = str(info.get("name") or addr[0])[:64]
         swap = self.swap and needs_swap(self.p.name, info.get("os"))
         with self.lock:
             if self._stop.is_set():
@@ -271,9 +303,11 @@ class Server:
                 return
             peer = Peer(name, addr[0], info.get("os"), chan, Link(chan), bounds,
                         CMD_CTRL_SWAP if swap else {}, edge,
-                        ClipSync(self.p, self.recv_dir, self.log), screens)
+                        ClipSync(self.p, self.recv_dir, self.log, allow_clip=perms.get("clipboard"),
+                                 allow_files=perms.get("files")), screens, fp=fp, perms=perms)
             self.peers[peer.key] = peer
-            self.session.attach(peer.link)
+            if perms.get("session"):
+                self.session.attach(peer.link)
             changed = self.layout.get(name) != edge
             self.layout[name] = edge
         if changed and self.on_layout:
@@ -284,6 +318,8 @@ class Server:
         try:
             while True:
                 msg = chan.recv()
+                if msg.get("t") in ("lock", "wake") and not perms.get("session"):
+                    continue  # this computer may not lock or wake the others
                 if msg.get("t") == "lock" and not self.lock_was_deliberate(peer):
                     self.log(T("%s is vergrendeld (niet doorgegeven: je typte er niet op).") % name)
                     continue
@@ -464,16 +500,19 @@ class Server:
 class Client:
     """host="" means: find the server on the network (prefer server_name)."""
 
-    def __init__(self, plat, host, port, key, log=print, server_name=None, recv_dir=None,
+    def __init__(self, plat, host, port, sec, log=print, server_name=None, recv_dir=None,
                  on_connected=None, finder=None, lock_sync=True, name=None, on_arrive=None):
         self.p = plat
         self.host = (host or "").strip()
         self.port = port
-        self.key = key
+        self.sec = sec  # net.Security: our identity and the servers we trust
         self.server_name = server_name
         self.on_connected = on_connected
         self.finder = finder
-        self.clip = ClipSync(plat, recv_dir or default_recv_dir(), log)
+        self.clip = ClipSync(plat, recv_dir or default_recv_dir(), log, allow_clip=False, allow_files=False)
+        self.fp = None  # fingerprint of the server we are connected to
+        self.perms = {}
+        self.pair_requested = False  # you asked to pair with a new server
         self.lock_sync = lock_sync
         self.session = None
         self._log = log
@@ -495,9 +534,19 @@ class Client:
 
     def stop(self):
         self._stop.set()
+        self.disconnect_all()
+
+    def disconnect_all(self):
         chan = self._chan
         if chan:
             chan.close()
+
+    def _trust_changed(self, fp):
+        if fp is not None and fp == self.fp:
+            dev = self.sec.trust.get(fp)
+            if not dev or dev["perms"] != self.perms:
+                self.log(T("Verbinding verbroken: rechten gewijzigd of apparaat verwijderd."))
+                self.disconnect_all()
 
     def _target(self):
         """(name, ip, port) to connect to, or None while nothing suitable is found."""
@@ -522,9 +571,12 @@ class Client:
         if own_finder:
             self.finder = Finder()
         self.session = SessionSync(self.p, self.log, self.lock_sync)
+        self.sec.trust.listeners.append(self._trust_changed)
         try:
             self._loop()
         finally:
+            if self._trust_changed in self.sec.trust.listeners:
+                self.sec.trust.listeners.remove(self._trust_changed)
             self.session.stop()
             if own_finder:
                 self.finder.stop()
@@ -537,30 +589,45 @@ class Client:
                 self._stop.wait(1)
                 continue
             name, ip, port = target
-            chan = link = None
+            chan = link = sock = None
+            wait = 2
             try:
                 sock = socket.create_connection((ip, port), timeout=5)
-                sock.settimeout(10)
-                chan = self._chan = Channel(sock)
+                self._chan = sock
                 if self._stop.is_set():
                     break
                 from discovery import computer_name
-                info = client_handshake(chan, self.key, {"os": self.p.name,
-                                                         "name": self.name or computer_name(),
-                                                         "bounds": self.p.screen_bounds(),
-                                                         "screens": screens_of(self.p)})
+                # Pair only with a server you chose: the first one, or after "pair again".
+                self.sec.pair_allowed = self.pair_requested or not self.sec.trust.by_role("server")
+                chan, info, fp = client_connect(sock, self.sec, {"os": self.p.name,
+                                                                  "name": self.name or computer_name(),
+                                                                  "bounds": self.p.screen_bounds(),
+                                                                  "screens": screens_of(self.p)}, name)
+                self._chan = chan
+                self.pair_requested = False
+                self.fp = fp
+                self.perms = perms = (self.sec.trust.get(fp) or {}).get("perms") or {}
+                self.clip.allow_clip = bool(perms.get("clipboard"))
+                self.clip.allow_files = bool(perms.get("files"))
                 sock.settimeout(linkmod.RECV_TIMEOUT)
+                chan.max_frame = net.MAX_FRAME
                 link = Link(chan)
-                self.session.attach(link)
+                if perms.get("session"):
+                    self.session.attach(link)
                 self.peer_name = name
                 self.connected = True
                 self.log(T("Verbonden met %s (%s). Beweeg de muis over de rand van dat scherm.")
                          % (name, OS_NAMES.get(info.get("os"), "?")))
                 if self.on_connected:
                     self.on_connected(name, ip)
+                allow_input = bool(perms.get("input"))
                 while True:
                     msg = chan.recv()
                     t = msg.get("t")
+                    if t in ("m", "b", "s", "k", "enter") and not allow_input:
+                        continue  # this server may not control this computer
+                    if t in ("lock", "wake") and not perms.get("session"):
+                        continue
                     if t == "m":
                         inj.move(msg["x"], msg["y"])
                     elif t == "b":
@@ -585,7 +652,8 @@ class Client:
             except AuthError as e:
                 if not self._stop.is_set():
                     self.log(T("Inloggen bij %s mislukt: %s.") % (name, T(str(e))))
-            except (OSError, ValueError, KeyError) as e:
+                wait = 30 if isinstance(e, OldVersionError) else 10  # don't hammer the server
+            except (OSError, ValueError, KeyError, TypeError) as e:
                 if not self._stop.is_set():
                     if self.connected:
                         print("verbinding verbroken: %r" % e)
@@ -595,12 +663,15 @@ class Client:
                 inj.release_all()
                 self.clip.abort()
                 self._chan = None
+                self.fp = None
                 if link:
                     self.session.detach(link)
                     link.close()
                 if chan:
                     chan.close()
-            self._stop.wait(2)
+                elif sock:
+                    sock.close()
+            self._stop.wait(wait)
 
 
 # --------------------------------------------------------------------------
@@ -620,13 +691,20 @@ def main():
 
     for p in (s, c):
         p.add_argument("--port", type=int, default=DEFAULT_PORT)
-        p.add_argument("--password", help="gedeeld wachtwoord (anders wordt erom gevraagd)")
+        p.add_argument("--data", default=os.path.join(os.path.expanduser("~"), ".mouseshare-cli"),
+                       help="map met de sleutel van deze computer en de gekoppelde computers")
 
     args = ap.parse_args()
-    password = args.password or getpass.getpass("Wachtwoord (zelfde op beide computers): ")
-    if len(password) < 8:
-        sys.exit("Kies een wachtwoord van minstens 8 tekens.")
-    key = derive_key(password)
+    from net import make_security
+
+    def ask_code(req):
+        print("Koppelverzoek van %s (%s, %s), vingerafdruk %s" % (req.name, req.os, req.ip, req.short_fp))
+        code = input("Typ de code die op die computer staat (leeg = weigeren): ").strip()
+        return (code, None) if code else None
+
+    key = make_security(args.data, on_pair_request=ask_code,
+                        on_pair_code=lambda code, srv, fp: print(
+                            "Koppelcode voor %s (vingerafdruk %s): %s" % (srv, fp, code)))
     plat = load_platform()
 
     try:

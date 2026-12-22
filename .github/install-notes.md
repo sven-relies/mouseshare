@@ -1,6 +1,6 @@
 ## Installeren
 
-**Mac** (Apple Silicon, M1 of nieuwer): download `mouseshare-{VERSION}-mac.dmg`, open hem en sleep mouseshare naar Programma's. Zegt macOS dat mouseshare *niet geopend* kan worden? Klik *Gereed*, ga naar *Systeeminstellingen → Privacy en beveiliging*, scrol naar beneden en klik bij mouseshare op *Toch openen*. mouseshare vertelt daarna zelf welke toestemming nog nodig is.
+**Mac**: download `mouseshare-{VERSION}-mac.dmg` (Apple Silicon, M1 of nieuwer) of `mouseshare-{VERSION}-mac-intel.dmg` (Intel), open hem en sleep mouseshare naar Programma's. Zegt macOS dat mouseshare *niet geopend* kan worden? Klik *Gereed*, ga naar *Systeeminstellingen → Privacy en beveiliging*, scrol naar beneden en klik bij mouseshare op *Toch openen*. mouseshare vertelt daarna zelf welke toestemming nog nodig is.
 
 **Windows**: download `mouseshare-{VERSION}-windows-setup.exe` en start hem. Waarschuwt SmartScreen? Klik *Meer informatie* → *Toch uitvoeren*. Laat *Ook vensters met beheerrechten bedienen* aangevinkt als je Taakbeheer en installatievensters wilt kunnen bedienen.
 
@@ -10,7 +10,7 @@ Heb je al mouseshare 1.2.0 of nieuwer? Dan meldt mouseshare nieuwe versies vanze
 
 ## Install
 
-**Mac** (Apple Silicon): open the `.dmg` and drag mouseshare to Applications. If macOS says it *cannot be opened*, click *Done*, go to *System Settings → Privacy & Security*, scroll down and click *Open Anyway*. mouseshare then tells you which permission it still needs.
+**Mac**: `-mac.dmg` for Apple Silicon, `-mac-intel.dmg` for Intel. Open the `.dmg` and drag mouseshare to Applications. If macOS says it *cannot be opened*, click *Done*, go to *System Settings → Privacy & Security*, scroll down and click *Open Anyway*. mouseshare then tells you which permission it still needs.
 
 **Windows**: run the `-windows-setup.exe`. If SmartScreen warns, click *More info* → *Run anyway*. Keep *Also control windows with administrator rights* ticked to control Task Manager and installers.
 

@@ -7,8 +7,9 @@ cd /d "%~dp0"
 for /f "tokens=3 delims= " %%v in ('findstr /b /c:"VERSION = " app.py') do set VERSION=%%~v
 echo ==^> mouseshare %VERSION% bouwen
 
-set PY=
-where py >nul 2>nul && set PY=py -3
+rem MS_PYTHON: a fixed Python (the build server sets it, so tests and build use the same one)
+set "PY=%MS_PYTHON%"
+if not defined PY where py >nul 2>nul && set PY=py -3
 if not defined PY where python >nul 2>nul && set PY=python
 if not defined PY (
   echo Python niet gevonden. Installeer Python 3 van https://www.python.org en vink "Add to PATH" aan.
@@ -27,6 +28,8 @@ echo ==^> Tests
 
 echo ==^> App bouwen
 if exist dist\mouseshare rmdir /s /q dist\mouseshare
+rem cryptography uses the stable ABI: its _rust.pyd needs python3.dll next to python313.dll
+for /f "delims=" %%i in ('%VENV%\Scripts\python -c "import sys,os;print(os.path.join(sys.base_prefix,'python3.dll'))"') do set PY3DLL=%%i
 %VENV%\Scripts\pyinstaller --noconfirm --clean --windowed ^
   --name mouseshare ^
   --icon "%CD%\assets\icon.ico" ^
@@ -34,6 +37,8 @@ if exist dist\mouseshare rmdir /s /q dist\mouseshare
   --add-data "%CD%\assets\icon.png;assets" ^
   --hidden-import pystray._win32 ^
   --collect-data sv_ttk ^
+  --add-binary "%PY3DLL%;." ^
+  --hidden-import cryptography.hazmat.bindings._rust ^
   --exclude-module plat_mac --exclude-module plat_linux --exclude-module Quartz ^
   --workpath build\pyinstaller --specpath build --distpath dist ^
   app.py || goto :fail

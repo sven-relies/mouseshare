@@ -14,13 +14,17 @@ import threading
 import time
 
 APP_NAME = "mouseshare"
-VERSION = "1.6.2"
+VERSION = "1.7.0"
 HOMEPAGE = "https://github.com/sven-relies/mouseshare"
 FROZEN = getattr(sys, "frozen", False)
 INSTANCE_PORT = 24851  # localhost-only: keeps the app single and lets a 2nd launch show the window
 
 
 def data_dir():
+    override = os.environ.get("MOUSESHARE_DATA_DIR")  # tests: never touch the real settings
+    if override:
+        os.makedirs(override, exist_ok=True)
+        return override
     if sys.platform == "win32":
         base = os.environ.get("APPDATA") or os.path.expanduser("~")
     elif sys.platform == "darwin":
@@ -66,7 +70,9 @@ import updater  # noqa: E402
 from discovery import Finder, computer_name  # noqa: E402
 from i18n import T  # noqa: E402
 from mouseshare import Client, Server, load_platform, local_ip  # noqa: E402
-from net import DEFAULT_PORT, derive_key  # noqa: E402
+import identity  # noqa: E402
+from net import DEFAULT_PORT, PAIR_TIMEOUT, make_security  # noqa: E402
+from trust import DEFAULT_PERMS  # noqa: E402
 from tray import create_tray  # noqa: E402
 
 CONFIG_PATH = os.path.join(data_dir(), "config.json")
@@ -300,6 +306,18 @@ class App:
         if instance_sock is not None:
             threading.Thread(target=self._instance_listener, args=(instance_sock,), daemon=True).start()
 
+        # Our own key and the computers we trust (protocol 2). The old shared
+        # password (version 1.x) is no longer used: forget it.
+        self.sec = make_security(data_dir(), on_pair_request=self._pair_request,
+                                 on_pair_code=lambda code, srv, fp: self.events.put(("pair_code", (code, srv, fp))),
+                                 on_pair_done=lambda ok: self.events.put(("pair_done", ok)))
+        self.sec.trust.listeners.append(lambda fp: self.events.put(("trust", fp)))
+        self.pair_win = None
+        if self.cfg.get("key"):
+            self.cfg["key"] = ""
+            save_config(self.cfg)
+            self.sec.trust.event("Oud wachtwoord verwijderd: koppel de computers opnieuw met een code")
+
         self._build()
         self._on_role()
         self._set_state(T("Gestopt"), "off")
@@ -312,7 +330,8 @@ class App:
             self._autostart_defaults(first_run)
         # autostart_launch: "login" (started at login), "resume" (restarted after an
         # update) or False (started by you). Sharing starts right away if it was on.
-        if self.cfg["key"] and (autostart_launch == "login" or self.cfg.get("active", True)):
+        # No password any more: only the very first start waits for the welcome question.
+        if not first_run and (autostart_launch == "login" or self.cfg.get("active", True)):
             self.start()
             if autostart_launch:
                 root.after(300, self.hide)
@@ -359,6 +378,7 @@ class App:
         self.inputs = []
         self._build_overview()
         self._build_settings(c)
+        self._build_devices()
         self._build_log()
         self._build_about(c)
 
@@ -461,18 +481,6 @@ class App:
         self.target_box = ttk.Combobox(cl, textvariable=self.target, width=30, values=[T("Automatisch zoeken")])
         self.target_box.grid(row=0, column=1, sticky="w", padx=(10, 0))
         self.inputs.append(self.target_box)
-        row += 1
-
-        section(T("Wachtwoord"))
-        pw = ttk.Frame(p)
-        pw.grid(row=row, column=0, columnspan=2, sticky="ew")
-        self.password = tk.StringVar()
-        e = ttk.Entry(pw, textvariable=self.password, show="•", width=28)
-        e.grid(row=0, column=0, sticky="w")
-        self.inputs.append(e)
-        self.pw_hint = ttk.Label(pw, style="Muted.TLabel", text=T("opgeslagen; leeg laten = zo houden")
-                                 if c["key"] else T("minstens 8 tekens, hetzelfde op alle computers"))
-        self.pw_hint.grid(row=0, column=1, sticky="w", padx=(10, 0))
         row += 1
 
         section(T("Muis en toetsenbord"))
@@ -704,12 +712,11 @@ class App:
         self._on_role()
         self.cfg["role"] = self.role.get()
         save_config(self.cfg)
-        self.book.select(1)  # settings: the password is next
         messagebox.showinfo(
             APP_NAME,
-            T("Kies nu een wachtwoord en druk op Start.\n\n"
-              "Gebruik op de andere computers hetzelfde wachtwoord. De computers vinden elkaar "
-              "vanzelf op het netwerk."))
+            T("Druk op Start.\n\nDe computers vinden elkaar vanzelf op het netwerk. De eerste keer "
+              "toont de andere computer een koppelcode van 6 cijfers: typ die in op de computer "
+              "met de muis. Alleen gekoppelde computers krijgen toegang."))
 
     def _ask_permissions(self, missing):
         """Mac: explain exactly which switch is missing and offer a restart afterwards."""
@@ -829,6 +836,218 @@ class App:
         self.quit()
         return True
 
+    # ------------------------------------------------------------ devices and pairing
+    def _build_devices(self):
+        p = self._page(T("Apparaten"))
+        p.rowconfigure(2, weight=1)
+        top = ttk.Frame(p)
+        top.grid(row=0, column=0, columnspan=2, sticky="ew")
+        top.columnconfigure(0, weight=1)
+        ttk.Label(top, text=T("Alleen gekoppelde computers krijgen toegang. Verbindingen zijn versleuteld "
+                              "met TLS 1.3."), style="Muted.TLabel", wraplength=420).grid(row=0, column=0, sticky="w")
+        ttk.Button(top, text=T("Alles verbreken"), command=self._disconnect_all).grid(row=0, column=1, padx=(8, 0))
+        ttk.Label(top, text=T("Vingerafdruk van deze computer: %s") % identity.short_fp(self.sec.identity.fp),
+                  style="Muted.TLabel").grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 8))
+
+        cols = ("role", "os", "seen", "perms")
+        self.dev_tree = ttk.Treeview(p, columns=cols, height=5, selectmode="browse")
+        self.dev_tree.heading("#0", text=T("Computer"))
+        for col, title, w in (("role", T("Soort"), 110), ("os", T("Systeem"), 70),
+                              ("seen", T("Laatst gezien"), 110), ("perms", T("Rechten"), 170)):
+            self.dev_tree.heading(col, text=title)
+            self.dev_tree.column(col, width=w, stretch=col == "perms")
+        self.dev_tree.column("#0", width=140)
+        self.dev_tree.grid(row=2, column=0, columnspan=2, sticky="nsew")
+        self.dev_tree.bind("<<TreeviewSelect>>", lambda e: self._on_device_select())
+
+        perms = ttk.Frame(p)
+        perms.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.perm_vars = {}
+        for i, (perm, text) in enumerate((("input", T("mag deze computer besturen")),
+                                          ("clipboard", T("klembord")), ("files", T("bestanden")),
+                                          ("session", T("samen vergrendelen")))):
+            v = tk.BooleanVar()
+            cb = ttk.Checkbutton(perms, text=text, variable=v, command=lambda k=perm: self._set_perm(k))
+            cb.grid(row=0, column=i, sticky="w", padx=(0, 12))
+            self.perm_vars[perm] = (v, cb)
+        btns = ttk.Frame(p)
+        btns.grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.dev_remove = ttk.Button(btns, text=T("Verwijderen"), command=lambda: self._remove_device(False))
+        self.dev_remove.grid(row=0, column=0)
+        self.dev_block = ttk.Button(btns, text=T("Blokkeren"), command=lambda: self._remove_device(True))
+        self.dev_block.grid(row=0, column=1, padx=(8, 0))
+        self.dev_unblock = ttk.Button(btns, text=T("Deblokkeren"), command=self._unblock_device)
+        self.dev_unblock.grid(row=0, column=2, padx=(8, 0))
+        self.pair_btn = ttk.Button(btns, text=T("Met een nieuwe server koppelen"), command=self._pair_again)
+        self.pair_btn.grid(row=0, column=3, padx=(8, 0))
+
+        ttk.Label(p, text=T("Beveiligingsmeldingen"), style="Section.TLabel").grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(12, 4))
+        self.sec_events = tk.Listbox(p, height=4, relief="flat", borderwidth=0, activestyle="none")
+        self.sec_events.grid(row=6, column=0, columnspan=2, sticky="ew")
+        self._refresh_devices()
+
+    def _refresh_devices(self):
+        tree = self.dev_tree
+        sel = tree.selection()
+        tree.delete(*tree.get_children())
+        perm_names = {"input": T("besturen"), "clipboard": T("klembord"), "files": T("bestanden"),
+                      "session": T("vergrendelen")}
+        active = set()
+        engine = self.engine
+        if engine is not None:
+            active = {getattr(peer, "fp", None) for peer in getattr(engine, "peers", {}).values()}
+            active.add(getattr(engine, "fp", None))
+        for fp, d in sorted(self.sec.trust.all().items(), key=lambda kv: kv[1].get("name", "")):
+            role = T("server (bestuurt mij)") if d.get("role") == "server" else T("client")
+            seen = T("nu verbonden") if fp in active else time.strftime(
+                "%d-%m %H:%M", time.localtime(d.get("last_seen") or 0))
+            granted = ", ".join(perm_names[k] for k in perm_names if d["perms"].get(k)
+                                and (k != "input" or d.get("role") == "server")) or T("niets")
+            tree.insert("", "end", iid=fp, text=d.get("name", "?"),
+                        values=(role, d.get("os", ""), seen, granted))
+        for fp, b in self.sec.trust.blocked.items():
+            tree.insert("", "end", iid=fp, text=b.get("name", fp[:8]), values=(T("geblokkeerd"), "", "", ""))
+        if sel and tree.exists(sel[0]):
+            tree.selection_set(sel[0])
+        self._on_device_select()
+        self.sec_events.delete(0, "end")
+        for when, template, args in list(self.sec.trust.events)[-20:][::-1]:
+            self.sec_events.insert("end", "%s  %s" % (time.strftime("%H:%M", time.localtime(when)),
+                                                      T(template) % args))
+
+    def _selected_fp(self):
+        sel = self.dev_tree.selection()
+        return sel[0] if sel else None
+
+    def _on_device_select(self):
+        fp = self._selected_fp()
+        dev = self.sec.trust.get(fp) if fp else None
+        for perm, (v, cb) in self.perm_vars.items():
+            v.set(bool(dev and dev["perms"].get(perm)))
+            usable = dev is not None and (perm != "input" or dev.get("role") == "server")
+            cb.state(["!disabled"] if usable else ["disabled"])
+        self.dev_remove.state(["!disabled"] if dev else ["disabled"])
+        self.dev_block.state(["!disabled"] if dev else ["disabled"])
+        self.dev_unblock.state(["!disabled"] if fp and self.sec.trust.is_blocked(fp) else ["disabled"])
+        self.pair_btn.grid() if self.role.get() == "client" else self.pair_btn.grid_remove()
+
+    def _set_perm(self, perm):
+        fp = self._selected_fp()
+        if fp:
+            self.sec.trust.set_perm(fp, perm, self.perm_vars[perm][0].get())
+
+    def _remove_device(self, block):
+        fp = self._selected_fp()
+        dev = self.sec.trust.get(fp) if fp else None
+        if not dev:
+            return
+        question = (T("%s blokkeren? Deze computer kan dan niet meer verbinden of koppelen.") if block
+                    else T("%s verwijderen? Om weer te verbinden moet je opnieuw koppelen."))
+        if messagebox.askyesno(APP_NAME, question % dev["name"]):
+            self.sec.trust.remove(fp, block=block)
+
+    def _unblock_device(self):
+        fp = self._selected_fp()
+        if fp:
+            self.sec.trust.unblock(fp)
+
+    def _disconnect_all(self):
+        engine = self.engine
+        if engine is not None:
+            engine.disconnect_all()
+            self.sec.trust.event("Alle verbindingen verbroken")
+        self.stop()
+
+    def _pair_again(self):
+        if messagebox.askyesno(APP_NAME, T("Met een nieuwe server koppelen? Bij de volgende verbinding "
+                                          "verschijnt een code die je op die server intypt.")):
+            engine = self.engine
+            if engine is not None and hasattr(engine, "pair_requested"):
+                engine.pair_requested = True
+                engine.disconnect_all()
+            else:
+                messagebox.showinfo(APP_NAME, T("Druk eerst op Start."))
+
+    def _pair_request(self, req):
+        """Engine thread: a new computer wants to pair. Blocks until you answer."""
+        done = threading.Event()
+        answer = []
+        self.events.put(("pair_request", (req, done, answer)))
+        if not done.wait(PAIR_TIMEOUT):
+            self.events.put(("pair_done", False))
+            return None
+        return answer[0] if answer else None
+
+    def _close_pair_win(self):
+        if self.pair_win is not None:
+            try:
+                self.pair_win.destroy()
+            except tk.TclError:
+                pass
+            self.pair_win = None
+
+    def _show_pair_request(self, req, done, answer):
+        self._close_pair_win()
+        self.show()
+        w = self.pair_win = tk.Toplevel(self.root)
+        w.title(T("Koppelverzoek"))
+        w.transient(self.root)
+        w.resizable(False, False)
+        f = ttk.Frame(w, padding=18)
+        f.grid(sticky="nsew")
+        ttk.Label(f, text=T("Een computer wil koppelen"), style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(f, text=T("Naam: %s\nSysteem: %s\nAdres: %s\nVingerafdruk: %s") % (
+            req.name, req.os or "?", req.ip, req.short_fp), justify="left").grid(row=1, column=0, sticky="w",
+                                                                                 pady=(6, 10))
+        ttk.Label(f, text=T("Typ de code van 6 cijfers die op die computer staat:")).grid(row=2, column=0, sticky="w")
+        code = tk.StringVar()
+        e = ttk.Entry(f, textvariable=code, width=10, font=("TkDefaultFont", 16))
+        e.grid(row=3, column=0, sticky="w", pady=(4, 10))
+        ttk.Label(f, text=T("Deze computer mag:")).grid(row=4, column=0, sticky="w")
+        pv = {}
+        for i, (perm, text) in enumerate((("clipboard", T("klembord delen")), ("files", T("bestanden sturen")),
+                                          ("session", T("samen vergrendelen")))):
+            pv[perm] = tk.BooleanVar(value=DEFAULT_PERMS[perm])
+            ttk.Checkbutton(f, text=text, variable=pv[perm]).grid(row=5 + i, column=0, sticky="w")
+        ttk.Label(f, text=T("Muis en toetsenbord gaan altijd mee. Ken je deze computer niet? Weiger dan."),
+                  style="Muted.TLabel", wraplength=320).grid(row=8, column=0, sticky="w", pady=(8, 0))
+        b = ttk.Frame(f)
+        b.grid(row=9, column=0, sticky="e", pady=(12, 0))
+
+        def finish(ok):
+            digits = "".join(ch for ch in code.get() if ch.isdigit())
+            if ok and len(digits) != 6:
+                messagebox.showwarning(APP_NAME, T("Typ de 6 cijfers van de code."), parent=w)
+                return
+            if ok:
+                perms = {k: v.get() for k, v in pv.items()}
+                perms["input"] = True
+                answer.append((digits, perms))
+            done.set()
+            self._close_pair_win()
+
+        ttk.Button(b, text=T("Weigeren"), command=lambda: finish(False)).grid(row=0, column=0)
+        ttk.Button(b, text=T("Koppelen"), command=lambda: finish(True)).grid(row=0, column=1, padx=(8, 0))
+        w.protocol("WM_DELETE_WINDOW", lambda: finish(False))
+        w.bind("<Return>", lambda ev: finish(True))
+        e.focus_set()
+
+    def _show_pair_code(self, code, server, fp):
+        self._close_pair_win()
+        self.show()
+        w = self.pair_win = tk.Toplevel(self.root)
+        w.title(T("Koppelcode"))
+        w.transient(self.root)
+        w.resizable(False, False)
+        f = ttk.Frame(w, padding=22)
+        f.grid(sticky="nsew")
+        ttk.Label(f, text=T("Typ deze code in op %s:") % server).grid(row=0, column=0)
+        ttk.Label(f, text="%s %s" % (code[:3], code[3:]), font=("TkDefaultFont", 36, "bold")).grid(
+            row=1, column=0, pady=10)
+        ttk.Label(f, text=T("Vingerafdruk van die computer: %s") % fp, style="Muted.TLabel").grid(row=2, column=0)
+        ttk.Label(f, text=T("Deel deze code met niemand anders."), style="Muted.TLabel").grid(row=3, column=0)
+
     # ------------------------------------------------------------ events from other threads
     def log(self, text):
         self.events.put(("log", text))
@@ -854,6 +1073,16 @@ class App:
                     if self.cfg["role"] == "client" and not self.cfg["host"] and name != self.cfg["server_name"]:
                         self.cfg["server_name"] = name  # remember it, so a new IP address is no problem
                         save_config(self.cfg)
+                elif kind == "pair_request":
+                    self._show_pair_request(*data)
+                elif kind == "pair_code":
+                    self._show_pair_code(*data)
+                elif kind == "pair_done":
+                    self._close_pair_win()
+                    if data:
+                        self.status.set(T("Gekoppeld."))
+                elif kind == "trust":
+                    self._refresh_devices()
                 elif kind == "arrive":
                     if self.cfg.get("highlight", True):
                         self.show_ring()
@@ -1093,21 +1322,6 @@ class App:
         c["hide_cursor"] = self.hide_cursor.get()
         c["notifications"] = self.notifications.get()
         c["lock_sync"] = self.lock_sync.get()
-        pw = self.password.get()
-        if pw:
-            if len(pw) < 8:
-                self.show()
-                self.book.select(1)
-                messagebox.showwarning(APP_NAME, T("Kies een wachtwoord van minstens 8 tekens."))
-                return
-            c["key"] = derive_key(pw).hex()
-            self.password.set("")
-            self.pw_hint.configure(text=T("opgeslagen; leeg laten = zo houden"))
-        if not c["key"]:
-            self.show()
-            self.book.select(1)
-            messagebox.showwarning(APP_NAME, T("Vul een wachtwoord in (hetzelfde op alle computers)."))
-            return
         save_config(c)
 
         missing = self.plat.ensure_permissions(capture=c["role"] == "server")
@@ -1115,7 +1329,7 @@ class App:
             self._ask_permissions(missing)
             return
 
-        key = bytes.fromhex(c["key"])
+        key = self.sec
         if c["role"] == "server":
             self.plat.hide_cursor = c["hide_cursor"]
             self.engine = Server(self.plat, c["edge"], key, c["port"], swap=c["swap"],
@@ -1258,7 +1472,9 @@ def main():
     i18n.set_language(load_config().get("language", "auto"))
     if "--smoke-test" in sys.argv:  # used by the build scripts
         root = tk.Tk()
-        App(root, autostart_launch=False, with_tray=False, first_run_prompt=False)
+        app = App(root, autostart_launch=False, with_tray=False, first_run_prompt=False)
+        if "--tab" in sys.argv:
+            app.book.select(int(sys.argv[sys.argv.index("--tab") + 1]))
         root.update()
         if "--screenshot" in sys.argv:
             path = sys.argv[sys.argv.index("--screenshot") + 1]

@@ -15,12 +15,26 @@ import link as linkmod
 import session as sessionmod
 import mouseshare
 from mouseshare import Client, Server
-
 # The geometry tests below check exact positions and instant switching; the
 # anti-bounce margins (AntiBounce) are tested separately with their real values.
 REAL_INSET, REAL_GRACE = mouseshare.ENTRY_INSET, mouseshare.SWITCH_GRACE
 mouseshare.ENTRY_INSET, mouseshare.RETURN_INSET, mouseshare.SWITCH_GRACE = 0, 2, 0
-from net import AuthError, Channel, client_handshake, derive_key, server_handshake
+
+import net
+from net import AuthError, make_security
+
+ALL_PERMS = {"input": True, "clipboard": True, "files": True, "session": True}
+
+
+def new_security(**kw):
+    folder = tempfile.mkdtemp()
+    return make_security(folder, **kw)
+
+
+def pair_directly(ssec, csec, name="client", perms=ALL_PERMS, cperms=ALL_PERMS):
+    """Both trust each other, as after pairing (no network)."""
+    ssec.trust.add(csec.identity.fp, name, "windows", "client", perms)
+    csec.trust.add(ssec.identity.fp, "server", "mac", "server", cperms)
 
 
 class FakeInjector:
@@ -144,53 +158,6 @@ def make_server(edge="right"):
     srv = Server(FakePlat(), edge, b"k" * 32, 0, recv_dir=tempfile.mkdtemp())
     add_peer(srv)
     return srv
-
-class Handshake(unittest.TestCase):
-    def run_pair(self, spw, cpw):
-        a, b = socket.socketpair()
-        self.addCleanup(a.close)
-        self.addCleanup(b.close)
-        sc, cc = Channel(a), Channel(b)
-        res = {}
-
-        def srv():
-            try:
-                res["client_info"] = server_handshake(sc, derive_key(spw), {"os": "mac"})
-            except Exception as e:
-                res["server_err"] = e
-
-        t = threading.Thread(target=srv)
-        t.start()
-        try:
-            res["server_info"] = client_handshake(cc, derive_key(cpw), {"os": "windows", "bounds": [0, 0, 1, 1]})
-        except Exception as e:
-            res["client_err"] = e
-        t.join()
-        return sc, cc, res
-
-    def test_ok_and_encrypted_roundtrip(self):
-        sc, cc, res = self.run_pair("wachtwoord1", "wachtwoord1")
-        self.assertEqual(res["server_info"]["os"], "mac")
-        msgs = [{"t": "k", "k": "a", "d": True}, {"t": "clip", "text": "héllo 🙂" * 500}]
-        for m in msgs:
-            for tx, rx in ((sc, cc), (cc, sc)):
-                t = threading.Thread(target=tx.send, args=(m,))
-                t.start()
-                self.assertEqual(rx.recv(), m)
-                t.join()
-
-    def test_wrong_password(self):
-        _, _, res = self.run_pair("wachtwoord1", "anders123")
-        self.assertIsInstance(res["server_err"], AuthError)
-        self.assertIsInstance(res["client_err"], AuthError)
-
-    def test_tamper_detected(self):
-        sc, cc, _ = self.run_pair("wachtwoord1", "wachtwoord1")
-        sc._send_seq += 1  # simulates a replayed/skipped frame
-        sc.send({"t": "ping"})
-        with self.assertRaises(AuthError):
-            cc.recv()
-
 
 class Switching(unittest.TestCase):
     def test_cross_right_and_back(self):
@@ -406,14 +373,15 @@ class Live(unittest.TestCase):
         linkmod.RECV_TIMEOUT, linkmod.HEARTBEAT = 1.0, 0.2  # 10x faster than real
         sessionmod.POLL = 0.05
         Live.PORT += 1
-        self.key = mouseshare.derive_key("testtest")
+        self.ssec, self.csec = new_security(), new_security()
+        pair_directly(self.ssec, self.csec)
         self.sp = FakePlat("mac", (0, 0, 1440, 900))
         self.cp = FakePlat("windows", (0, 0, 1920, 1080))
-        self.srv = mouseshare.Server(self.sp, "right", self.key, Live.PORT, log=lambda m: None,
+        self.srv = mouseshare.Server(self.sp, "right", self.ssec, Live.PORT, log=lambda m: None,
                                      recv_dir=tempfile.mkdtemp(), discoverable=False)
         threading.Thread(target=self.srv.run, daemon=True).start()
         time.sleep(0.2)
-        self.cli = Client(self.cp, "127.0.0.1", Live.PORT, self.key, log=lambda m: None,
+        self.cli = Client(self.cp, "127.0.0.1", Live.PORT, self.csec, log=lambda m: None,
                           recv_dir=tempfile.mkdtemp())
         threading.Thread(target=self.cli.run, daemon=True).start()
         self.wait(lambda: self.srv.connected and self.cli.connected)
@@ -555,7 +523,9 @@ class Live(unittest.TestCase):
         # Regression: a second computer used to kick out the first, and the two
         # then kept kicking each other out.
         lp = FakePlat("mac", (0, 0, 1280, 800))
-        cli2 = Client(lp, "127.0.0.1", Live.PORT, self.key, log=lambda m: None,
+        sec2 = new_security()
+        pair_directly(self.ssec, sec2, "laptop")
+        cli2 = Client(lp, "127.0.0.1", Live.PORT, sec2, log=lambda m: None,
                       recv_dir=tempfile.mkdtemp(), name="laptop")
         threading.Thread(target=cli2.run, daemon=True).start()
         self.addCleanup(cli2.stop)
@@ -580,6 +550,367 @@ class Live(unittest.TestCase):
             linkmod._safe_rel("../../etc/passwd")
         with self.assertRaises(ValueError):
             linkmod._safe_rel("C:/Windows")
+
+
+class Recorder:
+    """Socket wrapper: records what is sent and can flip a byte (tampering)."""
+
+    def __init__(self, sock):
+        self.sock, self.sent, self.tamper = sock, bytearray(), False
+
+    def sendall(self, data):
+        data = bytearray(data)
+        if self.tamper and len(data) > 20:
+            data[len(data) // 2] ^= 0x01
+            self.tamper = False
+        self.sent += data
+        self.sock.sendall(bytes(data))
+
+    def __getattr__(self, name):
+        return getattr(self.sock, name)
+
+
+class SecurityV2(unittest.TestCase):
+    """Protocol 2: TLS 1.3, device identities, pairing with a code (SPAKE2)."""
+
+    def setUp(self):
+        self.saved_wait = net.V1_WAIT
+        net.V1_WAIT = 0.3
+
+    def tearDown(self):
+        net.V1_WAIT = self.saved_wait
+
+    def handshake(self, ssec, csec, wrap=None, ip="10.0.0.2"):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        res = {}
+
+        def srv():
+            try:
+                res["server"] = net.server_accept(a, ssec, {"os": "mac", "name": "pc"}, ip)
+            except Exception as e:
+                res["server_err"] = e
+
+        t = threading.Thread(target=srv)
+        t.start()
+        try:
+            res["client"] = net.client_connect(wrap(b) if wrap else b, csec,
+                                               {"os": "windows", "bounds": [0, 0, 1, 1], "name": "laptop"})
+        except Exception as e:
+            res["client_err"] = e
+        t.join(15)
+        return res
+
+    def pairing_secs(self, wrong=False, refuse=False):
+        shown = {}
+        got = threading.Event()
+
+        def on_code(code, srv, fp):
+            shown["code"] = code
+            got.set()
+
+        def on_request(req):
+            shown["request"] = req
+            if refuse:
+                return None
+            got.wait(5)
+            code = shown["code"]
+            if wrong:
+                code = "%06d" % ((int(code) + 1) % 1000000)
+            return code, {"clipboard": True}
+
+        return new_security(on_pair_request=on_request), new_security(on_pair_code=on_code), shown
+
+    def test_trusted_devices_connect_over_tls13(self):
+        ssec, csec = new_security(), new_security()
+        pair_directly(ssec, csec)
+        res = self.handshake(ssec, csec)
+        self.assertNotIn("server_err", res)
+        chan_s, info, fp = res["server"]
+        chan_c = res["client"][0]
+        self.assertEqual(fp, csec.identity.fp.hex())
+        self.assertEqual(chan_c.sock.version(), "TLSv1.3")
+        msg = {"t": "clip", "text": "héllo 🙂" * 2000}
+        chan_s.max_frame = chan_c.max_frame = net.MAX_FRAME
+        t = threading.Thread(target=chan_c.send, args=(msg,))
+        t.start()
+        self.assertEqual(chan_s.recv(), msg)
+        t.join()
+
+    def test_pairing_with_code(self):
+        ssec, csec, shown = self.pairing_secs()
+        res = self.handshake(ssec, csec)
+        self.assertNotIn("server_err", res)
+        self.assertNotIn("client_err", res)
+        self.assertEqual(len(shown["code"]), 6)
+        self.assertEqual(shown["request"].name, "laptop")
+        dev = ssec.trust.get(csec.identity.fp)
+        self.assertEqual(dev["role"], "client")
+        self.assertEqual(dev["perms"], {"input": True, "clipboard": True, "files": False, "session": False})
+        cdev = csec.trust.get(ssec.identity.fp)
+        self.assertEqual(cdev["role"], "server")
+        self.assertEqual(cdev["perms"], {"input": True, "clipboard": False, "files": False, "session": False})
+        # the next connection needs no code
+        shown.clear()
+        res = self.handshake(ssec, csec)
+        self.assertNotIn("server_err", res)
+        self.assertNotIn("code", shown)
+
+    def test_wrong_code_gives_no_access(self):
+        ssec, csec, shown = self.pairing_secs(wrong=True)
+        res = self.handshake(ssec, csec)
+        self.assertIsInstance(res["server_err"], AuthError)
+        self.assertIsInstance(res["client_err"], AuthError)
+        self.assertEqual(ssec.trust.all(), {})
+        self.assertEqual(csec.trust.all(), {})
+
+    def test_refused_pairing(self):
+        ssec, csec, _ = self.pairing_secs(refuse=True)
+        res = self.handshake(ssec, csec)
+        self.assertIsInstance(res["server_err"], AuthError)
+        self.assertIsInstance(res["client_err"], AuthError)
+        self.assertEqual(ssec.trust.all(), {})
+
+    def test_unknown_device_is_refused_without_asking(self):
+        asked = []
+        ssec = new_security(on_pair_request=lambda r: asked.append(r))
+        csec = new_security()
+        csec.trust.add(new_security().identity.fp, "other", "mac", "server")
+        csec.pair_allowed = False  # it trusts another server: it may not pair here
+        res = self.handshake(ssec, csec)
+        self.assertIsInstance(res["client_err"], AuthError)
+        self.assertEqual(asked, [])
+        # a client that does not ask to pair is refused by the server too
+        ssec2, csec2 = new_security(), new_security()
+        csec2.trust.add(ssec2.identity.fp, "server", "mac", "server")  # one-sided trust
+        res = self.handshake(ssec2, csec2)
+        self.assertIsInstance(res["server_err"], AuthError)
+        self.assertIsInstance(res["client_err"], AuthError)
+
+    def test_man_in_the_middle_is_detected(self):
+        ssec, csec = new_security(), new_security()
+        pair_directly(ssec, csec)
+        mitm = new_security(on_pair_request=lambda r: None)
+        csec.pair_allowed = False
+        res = self.handshake(mitm, csec)  # the attacker answers instead of the real server
+        self.assertIsInstance(res["client_err"], AuthError)
+        self.assertNotIn("server", res)
+
+    def test_relayed_signature_is_rejected(self):
+        # An attacker in the middle cannot reuse the client's proof: it signs the
+        # fingerprint the client saw (the attacker's), not the real server's.
+        ssec, csec = new_security(), new_security()
+        pair_directly(ssec, csec)
+        attacker = new_security()
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        res = {}
+        t = threading.Thread(target=lambda: res.setdefault("r", self._accept(a, ssec)))
+        t.start()
+        tls = net.TLSStream(b, attacker.cli_ctx, server_side=False)
+        chan = net.Channel(tls)
+        nonce = bytes.fromhex(chan.recv()["nonce"])
+        relayed = csec.identity.sign(net._auth_data(attacker.identity.fp, nonce, csec.identity.fp))
+        chan.send({"cert": net._b64(csec.identity.cert_der), "sig": net._b64(relayed), "info": {}, "pair": False})
+        t.join(10)
+        self.assertIsInstance(res["r"], AuthError)
+
+    def _accept(self, sock, sec):
+        try:
+            return net.server_accept(sock, sec, {"os": "mac"}, "10.0.0.9")
+        except Exception as e:
+            return e
+
+    def test_replayed_session_is_rejected(self):
+        ssec, csec = new_security(), new_security()
+        pair_directly(ssec, csec)
+        rec = {}
+        res = self.handshake(ssec, csec, wrap=lambda s: rec.setdefault("r", Recorder(s)))
+        self.assertNotIn("server_err", res)
+        recorded = bytes(rec["r"].sent)
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        out = {}
+        t = threading.Thread(target=lambda: out.setdefault("r", self._accept(a, ssec)))
+        t.start()
+        b.sendall(recorded)  # the attacker replays everything the client sent
+        t.join(15)
+        self.assertIsInstance(out["r"], Exception)
+        self.assertNotIsInstance(out["r"], tuple)
+
+    def test_tampered_record_is_rejected(self):
+        ssec, csec = new_security(), new_security()
+        pair_directly(ssec, csec)
+        rec = {}
+        res = self.handshake(ssec, csec, wrap=lambda s: rec.setdefault("r", Recorder(s)))
+        chan_s, chan_c = res["server"][0], res["client"][0]
+        rec["r"].tamper = True
+        threading.Thread(target=chan_c.send, args=({"t": "k", "k": "a", "d": True},)).start()
+        with self.assertRaises(Exception) as cm:
+            chan_s.recv()
+        self.assertNotIsInstance(cm.exception, AssertionError)
+
+    def test_blocked_device_is_refused(self):
+        ssec, csec = new_security(), new_security()
+        pair_directly(ssec, csec)
+        ssec.trust.remove(csec.identity.fp.hex(), block=True)
+        res = self.handshake(ssec, csec)
+        self.assertIsInstance(res["server_err"], AuthError)
+        self.assertTrue(ssec.trust.is_blocked(csec.identity.fp))
+
+    def test_old_version_client_is_told_to_update(self):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        out = {}
+        t = threading.Thread(target=lambda: out.setdefault("r", self._accept(a, new_security())))
+        t.start()
+        hello = net.Channel(b).recv()  # a 1.x client waits for this and checks "v"
+        t.join(5)
+        self.assertEqual(hello["v"], 2)
+        self.assertIsInstance(out["r"], net.OldVersionError)
+
+    def test_large_frame_before_login_is_refused(self):
+        ssec = new_security()
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        out = {}
+        t = threading.Thread(target=lambda: out.setdefault("r", self._accept(a, ssec)))
+        t.start()
+        tls = net.TLSStream(b, new_security().cli_ctx, server_side=False)
+        net.Channel(tls).recv()
+        tls.sendall(b"\x00\x10\x00\x00" + b"x" * 100)  # announces 1 MB
+        t.join(10)
+        self.assertIsInstance(out["r"], ConnectionError)
+
+    def test_rate_limit_after_wrong_codes(self):
+        ssec, csec, _ = self.pairing_secs(wrong=True)
+        for _ in range(3):
+            self.handshake(ssec, csec, ip="10.0.0.66")
+        res = self.handshake(ssec, csec, ip="10.0.0.66")
+        self.assertIn("te veel", str(res["server_err"]))
+
+    def test_identity_is_kept_and_private(self):
+        folder = tempfile.mkdtemp()
+        a = make_security(folder)
+        b = make_security(folder)
+        self.assertEqual(a.identity.fp, b.identity.fp)
+        if sys.platform != "win32":
+            mode = os.stat(os.path.join(folder, "device-key.pem")).st_mode & 0o777
+            self.assertEqual(mode, 0o600)
+
+
+class LivePermissions(unittest.TestCase):
+    """Permissions and revocation on a real server and client."""
+
+    PORT = 24940
+
+    def setUp(self):
+        self.saved = (linkmod.RECV_TIMEOUT, linkmod.HEARTBEAT, sessionmod.POLL)
+        linkmod.RECV_TIMEOUT, linkmod.HEARTBEAT = 1.0, 0.2
+        sessionmod.POLL = 0.05
+        LivePermissions.PORT += 1
+
+    def tearDown(self):
+        for x in getattr(self, "running", []):
+            x.stop()
+        time.sleep(0.6)
+        linkmod.RECV_TIMEOUT, linkmod.HEARTBEAT, sessionmod.POLL = self.saved
+
+    def start(self, perms, cperms):
+        self.ssec, self.csec = new_security(), new_security()
+        pair_directly(self.ssec, self.csec, perms=perms, cperms=cperms)
+        self.sp = FakePlat("mac", (0, 0, 1440, 900))
+        self.cp = FakePlat("windows", (0, 0, 1920, 1080))
+        self.srv = mouseshare.Server(self.sp, "right", self.ssec, LivePermissions.PORT, log=lambda m: None,
+                                     recv_dir=tempfile.mkdtemp(), discoverable=False)
+        threading.Thread(target=self.srv.run, daemon=True).start()
+        time.sleep(0.2)
+        self.cli = Client(self.cp, "127.0.0.1", LivePermissions.PORT, self.csec, log=lambda m: None,
+                          recv_dir=tempfile.mkdtemp())
+        threading.Thread(target=self.cli.run, daemon=True).start()
+        self.running = [self.cli, self.srv]
+        Live.wait(self, lambda: self.srv.connected and self.cli.connected)
+
+    def test_clipboard_off_by_default_both_ways(self):
+        default = {"input": True, "clipboard": False, "files": False, "session": False}
+        self.start(default, default)
+        self.cp.text = "geheim van de laptop"
+        self.cp.seq += 1
+        self.sp.text = "geheim van de pc"
+        self.sp.seq += 1
+        self.srv.on_move(1439, 400, 5, 0)  # to the client and back
+        Live.wait(self, lambda: self.cp.inj.log)
+        self.srv.on_move(0, 400, -3000, 0)
+        time.sleep(1.0)
+        self.assertEqual(self.cp.text, "geheim van de laptop")
+        self.assertEqual(self.sp.text, "geheim van de pc")
+
+    def test_client_can_refuse_input(self):
+        self.start(ALL_PERMS, dict(ALL_PERMS, input=False))
+        self.srv.on_move(1439, 400, 5, 0)
+        self.srv.on_key("a", True)
+        time.sleep(1.0)
+        self.assertEqual([e for e in self.cp.inj.log if e[0] == "key"], [])
+
+    def test_removing_a_device_cuts_it_off(self):
+        self.start(ALL_PERMS, ALL_PERMS)
+        self.ssec.trust.remove(self.csec.identity.fp.hex())
+        Live.wait(self, lambda: not self.srv.connected)
+        time.sleep(3)
+        self.assertFalse(self.srv.connected)
+        self.assertFalse(self.cli.connected)
+
+    def test_permission_change_reconnects_with_new_rights(self):
+        self.start(ALL_PERMS, ALL_PERMS)
+        fp = self.csec.identity.fp.hex()
+        self.ssec.trust.set_perm(fp, "files", False)
+        Live.wait(self, lambda: self.srv.connected and list(self.srv.peers.values())[0].perms.get("files") is False)
+
+
+class ReceivedFiles(unittest.TestCase):
+    def clip(self, **kw):
+        return linkmod.ClipSync(FakePlat(), tempfile.mkdtemp(), lambda m: None, **kw)
+
+    def test_bad_names_are_refused(self):
+        for bad in ("../x", "map/../../x", "C:/Windows/x", "map/D:/evil.dll", "map/D:evil.dll",
+                    "file.txt:stream", "map/CON", "nul.txt", "a\x00b", "trailing. ", "x" * 2000):
+            with self.assertRaises(ValueError, msg=bad):
+                linkmod._safe_rel(bad)
+        self.assertEqual(linkmod._safe_rel("map/sub/file.txt"), os.path.join("map", "sub", "file.txt"))
+
+    def test_bad_name_stops_only_the_transfer(self):
+        c = self.clip()
+        c.handle({"t": "files", "id": "abc", "size": 10, "tops": ["map"]})
+        self.assertTrue(c.handle({"t": "file", "id": "abc", "path": "map/D:/evil.dll", "size": 3}))
+        self.assertIsNone(c._incoming)
+
+    def test_more_than_announced_is_thrown_away(self):
+        import base64
+        c = self.clip()
+        c.handle({"t": "files", "id": "abc", "size": 4, "tops": ["a.bin"]})
+        folder = c._incoming["dir"]
+        c.handle({"t": "file", "id": "abc", "path": "a.bin", "size": 4})
+        c.handle({"t": "chunk", "id": "abc", "data": base64.b64encode(b"x" * 100).decode()})
+        self.assertIsNone(c._incoming)
+        self.assertFalse(os.path.exists(folder))
+
+    def test_too_large_announcement_is_refused(self):
+        c = self.clip()
+        c.handle({"t": "files", "id": "abc", "size": linkmod.FILE_LIMIT + 1, "tops": ["a"]})
+        self.assertIsNone(c._incoming)
+
+    def test_not_allowed_means_ignored(self):
+        p = FakePlat()
+        c = linkmod.ClipSync(p, tempfile.mkdtemp(), lambda m: None, allow_clip=False, allow_files=False)
+        c.handle({"t": "clip", "text": "binnengesmokkeld"})
+        self.assertNotEqual(p.text, "binnengesmokkeld")
+        c.handle({"t": "files", "id": "abc", "size": 1, "tops": ["a"]})
+        self.assertIsNone(c._incoming)
 
 
 class Discovery(unittest.TestCase):
@@ -982,6 +1313,17 @@ class Updater(unittest.TestCase):
         self.assertGreater(v("v1.10.0"), v("1.9.9"))
         self.assertEqual(v("v1.2"), (1, 2, 0))
         self.assertGreater(v("v1.2.0"), v("1.1.0"))
+
+    def test_mac_installer_matches_the_processor(self):
+        import platform
+        from unittest import mock
+        import updater
+        with mock.patch.object(sys, "platform", "darwin"):
+            with mock.patch.object(platform, "machine", return_value="x86_64"):
+                self.assertEqual(updater.asset_suffix(), "-mac-intel.dmg")
+            with mock.patch.object(platform, "machine", return_value="arm64"):
+                self.assertEqual(updater.asset_suffix(), "-mac.dmg")
+        self.assertFalse("mouseshare-1.7.0-mac-intel.dmg".endswith("-mac.dmg"))
 
 
 class Keymap(unittest.TestCase):

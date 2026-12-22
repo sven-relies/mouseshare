@@ -16,6 +16,7 @@ on:
 jobs:
   windows:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -30,6 +31,7 @@ jobs:
         shell: cmd
         env:
           CI: "1"
+          MS_PYTHON: python
         run: build_windows.bat
       - name: Show app log
         if: always()
@@ -49,6 +51,7 @@ jobs:
   linux:
     # 22.04: an older glibc, so the package also runs on older distributions
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -77,7 +80,17 @@ jobs:
           if-no-files-found: ignore
 
   mac:
-    runs-on: macos-latest
+    # Apple Silicon (arm64) and Intel (x86_64): each its own native build.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            artifact: mouseshare-mac
+          - runner: macos-26-intel
+            artifact: mouseshare-mac-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     env:
       MAC_SIGN_P12: ${{ secrets.MAC_SIGN_P12 }}
       MAC_SIGN_PASSWORD: ${{ secrets.MAC_SIGN_PASSWORD }}
@@ -116,7 +129,7 @@ jobs:
         run: cat "$HOME/Library/Application Support/mouseshare/mouseshare.log" || true
       - uses: actions/upload-artifact@v5
         with:
-          name: mouseshare-mac
+          name: ${{ matrix.artifact }}
           path: dist/*.dmg
 
   release:

@@ -54,7 +54,9 @@ STAGE=build/dmg
 rm -rf "$STAGE" && mkdir -p "$STAGE"
 cp -R dist/mouseshare.app "$STAGE/"
 ln -s /Applications "$STAGE/Programma's"
-DMG="dist/mouseshare-$VERSION-mac.dmg"
+# Apple Silicon keeps the old name (older versions update from it); Intel gets its own.
+if [ "$(uname -m)" = "x86_64" ]; then SUFFIX="mac-intel"; else SUFFIX="mac"; fi
+DMG="dist/mouseshare-$VERSION-$SUFFIX.dmg"
 rm -f "$DMG"
 hdiutil create -quiet -volname "mouseshare $VERSION" -srcfolder "$STAGE" -format UDZO "$DMG"
 rm -rf dist/mouseshare  # PyInstaller's intermediate folder
