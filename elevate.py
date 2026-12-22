@@ -19,6 +19,7 @@ import tempfile
 from xml.sax.saxutils import escape
 
 TASK = "mouseshare"
+LOGON_TASK = "mouseshare-logon"  # starts mouseshare elevated right at login (autostart)
 NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
 
 
@@ -45,13 +46,15 @@ def task_exists(name=TASK):
     return _schtasks("/Query", "/TN", name).returncode == 0
 
 
-def task_xml(exe, user, arguments="--elevated"):
+def task_xml(exe, user, arguments="--elevated", logon=False):
+    triggers = ("  <Triggers>\n    <LogonTrigger>\n      <Enabled>true</Enabled>\n      <UserId>%s</UserId>\n"
+                "    </LogonTrigger>\n  </Triggers>\n" % escape(user)) if logon else ""
     return """<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Description>Starts mouseshare with administrator rights, so it also works in Task Manager and installers. Started by mouseshare itself; no schedule.</Description>
   </RegistrationInfo>
-  <Principals>
+%s  <Principals>
     <Principal id="Author">
       <UserId>%s</UserId>
       <LogonType>InteractiveToken</LogonType>
@@ -75,7 +78,7 @@ def task_xml(exe, user, arguments="--elevated"):
     </Exec>
   </Actions>
 </Task>
-""" % (escape(user), escape(exe), escape(arguments))
+""" % (triggers, escape(user), escape(exe), escape(arguments))
 
 
 def current_user():
@@ -84,13 +87,13 @@ def current_user():
     return "%s\\%s" % (domain, user) if domain else user
 
 
-def install_task(exe=None, name=TASK):
+def install_task(exe=None, name=TASK, arguments="--elevated", logon=False):
     """Needs administrator rights. Returns (ok, message)."""
     exe = exe or sys.executable
     fd, path = tempfile.mkstemp(suffix=".xml")
     try:
         with os.fdopen(fd, "w", encoding="utf-16") as f:
-            f.write(task_xml(exe, current_user()))
+            f.write(task_xml(exe, current_user(), arguments, logon))
         r = _schtasks("/Create", "/TN", name, "/XML", path, "/F")
         return r.returncode == 0, (r.stdout + r.stderr).strip()
     finally:

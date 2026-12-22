@@ -1275,6 +1275,37 @@ class ImageFormats(unittest.TestCase):
         self.assertEqual(back.getpixel((2, 3)), (250, 1, 2))
 
 
+class StartAtLogin(unittest.TestCase):
+    def test_logon_task_starts_elevated_at_login(self):
+        import xml.dom.minidom
+        import elevate
+        x = elevate.task_xml(r"C:\Program Files\mouseshare\mouseshare.exe", r"PC\sven",
+                             "--elevated --autostart", logon=True)
+        doc = xml.dom.minidom.parseString(x.replace("UTF-16", "UTF-8"))
+        trig = doc.getElementsByTagName("LogonTrigger")
+        self.assertEqual(len(trig), 1)
+        self.assertEqual(trig[0].getElementsByTagName("UserId")[0].firstChild.data, r"PC\sven")
+        self.assertEqual(doc.getElementsByTagName("Arguments")[0].firstChild.data, "--elevated --autostart")
+        self.assertEqual(doc.getElementsByTagName("RunLevel")[0].firstChild.data, "HighestAvailable")
+
+    def test_on_demand_task_has_no_trigger(self):
+        import elevate
+        self.assertNotIn("Trigger", elevate.task_xml("m.exe", "sven"))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_logon_task_can_be_created(self):
+        import elevate
+        if not elevate.is_admin():
+            self.skipTest("needs administrator rights")
+        name = "mouseshare-selftest-logon"
+        ok, msg = elevate.install_task(sys.executable, name=name, arguments="--elevated --autostart", logon=True)
+        try:
+            self.assertTrue(ok, msg)
+            self.assertTrue(elevate.task_exists(name))
+        finally:
+            elevate.remove_task(name)
+
+
 class Updater(unittest.TestCase):
     def test_versions(self):
         import updater

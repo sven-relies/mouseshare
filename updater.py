@@ -212,7 +212,7 @@ if [ -d "$NEW" ]; then
 fi
 hdiutil detach -quiet "$MNT"
 rm -rf "$(dirname "$DMG")"
-open "$APP"
+open "$APP" --args --resume
 """
 
 
@@ -225,5 +225,5 @@ echo "=== update $(date) ==="
 for i in $(seq 1 100); do kill -0 "$PID" 2>/dev/null || break; sleep 0.2; done
 if pkexec apt-get install -y "$DEB"; then echo "bijgewerkt"; else echo "installeren mislukt of geweigerd"; fi
 rm -rf "$(dirname "$DEB")"
-nohup "$EXE" >/dev/null 2>&1 &
+nohup "$EXE" --resume >/dev/null 2>&1 &
 """

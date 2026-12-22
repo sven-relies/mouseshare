@@ -14,7 +14,7 @@ import threading
 import time
 
 APP_NAME = "mouseshare"
-VERSION = "1.6.1"
+VERSION = "1.6.2"
 HOMEPAGE = "https://github.com/sven-relies/mouseshare"
 FROZEN = getattr(sys, "frozen", False)
 INSTANCE_PORT = 24851  # localhost-only: keeps the app single and lets a 2nd launch show the window
@@ -82,7 +82,10 @@ EDGE_KEYS = ("right", "left", "top", "bottom")
 DEFAULTS = {"role": "server", "edge": "right", "host": "", "server_name": "", "swap": True,
             "invert_scroll": False, "hide_cursor": True, "key": "", "port": DEFAULT_PORT,
             "auto_update": True, "notifications": True, "lock_sync": True,
-            "layout": {}, "language": "auto", "highlight": True}
+            "layout": {}, "language": "auto", "highlight": True,
+            # sharing was on when mouseshare last ran: switch it on again by itself
+            # (after a restart, an update or logging in). Off only after you press Stop.
+            "active": True}
 UPDATE_EVERY_MS = 6 * 3600 * 1000
 LANGUAGES = (("auto", "Automatisch"), ("nl", "Nederlands"), ("en", "English"))
 
@@ -139,6 +142,8 @@ class Autostart:
     @classmethod
     def enabled(cls):
         if sys.platform == "win32":
+            if elevate.task_exists(elevate.LOGON_TASK):
+                return True
             import winreg
             try:
                 with winreg.OpenKey(winreg.HKEY_CURRENT_USER, cls.WIN_KEY) as k:
@@ -154,8 +159,17 @@ class Autostart:
     def set(cls, on):
         if sys.platform == "win32":
             import winreg
+            # With admin mode, a logon task starts mouseshare elevated right away at
+            # login (the Run key is started late by Windows, and then hands over).
+            fast = False
+            if elevate.is_admin():
+                if on and elevate.task_exists():
+                    fast = elevate.install_task(name=elevate.LOGON_TASK, arguments="--elevated --autostart",
+                                                logon=True)[0]
+                elif elevate.task_exists(elevate.LOGON_TASK):
+                    elevate.remove_task(elevate.LOGON_TASK)
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, cls.WIN_KEY, 0, winreg.KEY_SET_VALUE) as k:
-                if on:
+                if on and not fast:
                     winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, '"%s" --autostart' % sys.executable)
                 else:
                     try:
@@ -312,9 +326,15 @@ class App:
         if updater.available():
             root.after(15000, self._auto_check)
 
-        if autostart_launch:
+        if with_tray:  # the real app, not a test run
+            self._autostart_defaults(first_run)
+        # autostart_launch: "login" (started at login), "resume" (restarted after an
+        # update) or False (started by you). Sharing starts right away if it was on.
+        # No password any more: only the very first start waits for the welcome question.
+        if not first_run and (autostart_launch == "login" or self.cfg.get("active", True)):
             self.start()
-            root.after(300, self.hide)
+            if autostart_launch:
+                root.after(300, self.hide)
         elif first_run and first_run_prompt:
             root.after(300, self._first_run)
 
@@ -618,6 +638,24 @@ class App:
         if messagebox.askyesno(APP_NAME, T("De nieuwe taal is te zien na een herstart van mouseshare.\n\n"
                                            "Nu opnieuw starten?")):
             self.restart()
+
+    def _autostart_defaults(self, first_run):
+        """Start at login is on by default (once; switching it off later is respected).
+        Windows with admin mode: move it to the logon task, which starts sooner."""
+        if not Autostart.available():
+            return
+        try:
+            if not self.cfg.get("autostart_default_done"):
+                self.cfg["autostart_default_done"] = True
+                save_config(self.cfg)
+                if not Autostart.enabled():
+                    Autostart.set(True)
+                    self.autostart.set(True)
+            elif (sys.platform == "win32" and elevate.is_admin() and elevate.task_exists()
+                  and Autostart.enabled() and not elevate.task_exists(elevate.LOGON_TASK)):
+                Autostart.set(True)
+        except OSError as e:
+            print("automatisch starten instellen mislukt: %r" % e)
 
     def _on_autostart(self):
         try:
@@ -1259,6 +1297,8 @@ class App:
     def toggle(self):
         if self.engine:
             self.stop()
+            self.cfg["active"] = False  # you stopped it: stays off until you press Start
+            save_config(self.cfg)
         else:
             self.start()
 
@@ -1321,6 +1361,9 @@ class App:
         self.thread = threading.Thread(target=run, daemon=True)
         self.thread.start()
         self._set_running(True)
+        if not c.get("active", True):
+            c["active"] = True
+            save_config(c)
         self.book.select(0)
 
     def stop(self, wait=False):
@@ -1401,8 +1444,10 @@ def windows_elevated_handoff(lock):
         return False
     if not elevate.task_exists():
         return False
-    if "--autostart" in sys.argv:
-        open(AUTOSTART_FLAG, "w").close()  # the task can't pass arguments: leave a note
+    mode = "login" if "--autostart" in sys.argv else "resume" if "--resume" in sys.argv else None
+    if mode:
+        with open(AUTOSTART_FLAG, "w") as f:  # the task can't pass arguments: leave a note
+            f.write(mode)
     lock.close()
     if elevate.run_task():
         return True
@@ -1420,6 +1465,9 @@ def main():
         print("beheertaak aanmaken:", "gelukt" if ok else "mislukt", msg)
         sys.exit(0 if ok else 1)
     if "--remove-task" in sys.argv:
+        if elevate.task_exists(elevate.LOGON_TASK):
+            elevate.remove_task(elevate.LOGON_TASK)
+            Autostart.set(True)  # back to the normal way of starting at login
         sys.exit(0 if elevate.remove_task() else 1)
     i18n.set_language(load_config().get("language", "auto"))
     if "--smoke-test" in sys.argv:  # used by the build scripts
@@ -1476,10 +1524,14 @@ def main():
         root.withdraw()
         messagebox.showinfo(APP_NAME, T("mouseshare draait al. Kijk in de menubalk of het systeemvak."))
         return
-    autostart = "--autostart" in sys.argv
+    autostart = "login" if "--autostart" in sys.argv else "resume" if "--resume" in sys.argv else False
     if os.path.exists(AUTOSTART_FLAG):
-        autostart = True
-        os.remove(AUTOSTART_FLAG)
+        try:
+            with open(AUTOSTART_FLAG) as f:
+                autostart = "resume" if f.read().strip() == "resume" else "login"
+            os.remove(AUTOSTART_FLAG)
+        except OSError:
+            autostart = "login"
     App(root, autostart_launch=autostart, instance_sock=lock)
     root.mainloop()
 
