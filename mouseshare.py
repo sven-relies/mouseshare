@@ -38,6 +38,12 @@ HOTKEY_GROUPS = ({"lctrl", "rctrl"}, {"lalt", "ralt"}, {"lshift", "rshift"})
 LOCK_KEY_WINDOW = 5.0
 SHORTCUT_MODS = {"lctrl", "rctrl", "lalt", "ralt", "lcmd", "rcmd"}
 EDGE_ORDER = ("left", "right", "top", "bottom")
+# Switching should not bounce: arrive a few pixels inside the other screen, and
+# for a moment after a switch, a small movement back does not switch back
+# (pushing a mouse against an edge always jitters a pixel or two).
+ENTRY_INSET = 4    # arriving on another computer
+RETURN_INSET = 4   # arriving back on this one
+SWITCH_GRACE = 0.25
 EDGE_NAMES = {"left": "links", "right": "rechts", "top": "boven", "bottom": "onder"}
 
 
@@ -152,6 +158,8 @@ class Server:
         self.remote_keys = set()     # pressed while remote: their release stays remote
         self.local_buttons = set()
         self.remote_buttons = set()
+        self._switched_at = 0.0   # when the cursor last changed computer
+        self._last_left = None    # the computer it just came back from
 
     # ---- network ----
     def run(self):
@@ -328,7 +336,7 @@ class Server:
     def _entry_point(self, peer, x, y):
         e = peer.edge
         t = geo.map_along(e, geo.along(e, x, y), self.sb, peer.cb)
-        return geo.outer_point(peer.screens, geo.OPPOSITE[e], t)
+        return geo.outer_point(peer.screens, geo.OPPOSITE[e], t, inset=ENTRY_INSET)
 
     def _exit_point(self):
         """Where the cursor lands on the server, or None if still on the other computer."""
@@ -337,10 +345,11 @@ class Server:
         if not geo.beyond(peer.screens, vx, vy, geo.OPPOSITE[e]):
             return None
         t = geo.map_along(e, geo.along(e, vx, vy), peer.cb, self.sb)
-        return geo.outer_point(self.screens, e, t, inset=2)
+        return geo.outer_point(self.screens, e, t, inset=RETURN_INSET)
 
     # ---- switching ----
     def _enter_locked(self, peer, cx, cy):
+        self._switched_at = time.time()
         self.active = peer
         self.vx, self.vy = float(cx), float(cy)
         self.p.freeze_cursor()
@@ -349,6 +358,7 @@ class Server:
 
     def _leave_locked(self, sx, sy, notify=True):
         peer, self.active = self.active, None
+        self._switched_at, self._last_left = time.time(), peer
         self.remote_buttons.clear()
         self.p.unfreeze_cursor(sx, sy)
         if notify and peer:
@@ -382,7 +392,10 @@ class Server:
         with self.lock:
             if not self.active:
                 if self.peers and not self.local_buttons:
+                    settling = time.time() - self._switched_at < SWITCH_GRACE
                     for peer in self.peers.values():
+                        if settling and peer is self._last_left:
+                            continue  # just came back from there: don't bounce
                         if self._at_edge(x, y, peer.edge):
                             self._enter_locked(peer, *self._entry_point(peer, x, y))
                             return True
@@ -390,7 +403,7 @@ class Server:
             prev = (self.vx, self.vy)
             self.vx += dx
             self.vy += dy
-            if not self.remote_buttons:
+            if not self.remote_buttons and time.time() - self._switched_at >= SWITCH_GRACE:
                 out = self._exit_point()
                 if out:
                     self._leave_locked(*out)
