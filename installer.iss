@@ -56,14 +56,16 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""mouseshare"" dir=in action=allow program=""{app}\mouseshare.exe"" enable=yes profile=private,domain,public"; Flags: runhidden; StatusMsg: "Firewall instellen..."
 Filename: "{app}\mouseshare.exe"; Parameters: "--install-task"; Flags: runhidden waituntilterminated; Tasks: adminmode; StatusMsg: "Beheerrechten instellen..."
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN mouseshare /F"; Flags: runhidden; Tasks: not adminmode
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN mouseshare-logon /F"; Flags: runhidden; Tasks: not adminmode
 Filename: "{app}\mouseshare.exe"; Description: "{cm:LaunchProgram,mouseshare}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 ; After an update from within the app (silent install): start the new version again.
-Filename: "{app}\mouseshare.exe"; Flags: nowait runasoriginaluser; Check: WizardSilent
+Filename: "{app}\mouseshare.exe"; Parameters: "--resume"; Flags: nowait runasoriginaluser; Check: WizardSilent
 
 [UninstallRun]
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""mouseshare"""; Flags: runhidden; RunOnceId: "RemoveFirewallRule"
 Filename: "{sys}\taskkill.exe"; Parameters: "/f /im mouseshare.exe"; Flags: runhidden; RunOnceId: "StopApp"
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN mouseshare /F"; Flags: runhidden; RunOnceId: "RemoveAdminTask"
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN mouseshare-logon /F"; Flags: runhidden; RunOnceId: "RemoveLogonTask"
 
 [Registry]
 ; The app itself writes this value when you tick "start at login"; remove it on uninstall.
