@@ -72,6 +72,65 @@ def _display_bounds():
     return [int(minx), int(miny), int(maxx), int(maxy)]
 
 
+def _bounds(w):
+    b = w.get("kCGWindowBounds")
+    if not b:
+        return None
+    x, y, bw, bh = b["X"], b["Y"], b["Width"], b["Height"]
+    return (x, y, x + bw, y + bh) if bw > 0 and bh > 0 else None
+
+
+_sck_windows = {}       # window number -> SCWindow
+_sck_broken = [False]   # ScreenCaptureKit missing or not allowed: use the old way
+
+
+def _sck_wait(call, timeout=3.0):
+    """Runs an async ScreenCaptureKit call; its completion handler runs on another queue."""
+    done, out = threading.Event(), []
+
+    def handler(*args):
+        out.append(args)
+        done.set()
+    call(handler)
+    return out[0] if done.wait(timeout) and out else (None, None)
+
+
+def _sck_capture(wid, w, h):
+    """A picture of one window with ScreenCaptureKit, or None."""
+    if _sck_broken[0]:
+        return None
+    try:
+        import ScreenCaptureKit as SCK
+        if not hasattr(SCK, "SCScreenshotManager"):
+            raise ImportError("macOS 14 or later needed")
+    except ImportError:
+        _sck_broken[0] = True
+        return None
+    win = _sck_windows.get(wid)
+    if win is None:
+        content, err = _sck_wait(lambda cb: SCK.SCShareableContent
+                                 .getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_(
+                                     True, False, cb))
+        if content is None:
+            return None
+        for sw in content.windows():
+            _sck_windows[sw.windowID()] = sw
+        win = _sck_windows.get(wid)
+        if win is None:
+            return None
+    flt = SCK.SCContentFilter.alloc().initWithDesktopIndependentWindow_(win)
+    cfg = SCK.SCStreamConfiguration.alloc().init()
+    cfg.setWidth_(w)
+    cfg.setHeight_(h)
+    cfg.setShowsCursor_(False)
+    img, err = _sck_wait(lambda cb: SCK.SCScreenshotManager.captureImageWithFilter_configuration_completionHandler_(
+        flt, cfg, cb))
+    if img is None:
+        print("ScreenCaptureKit: %s (de oude manier wordt gebruikt)" % err)
+        _sck_broken[0] = True  # e.g. not allowed: don't try every frame
+    return img
+
+
 class MacPlatform:
     name = "mac"
 
@@ -227,6 +286,69 @@ class MacPlatform:
 
     def reveal(self, paths):
         subprocess.Popen(["open", "-R", paths[0]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    # ---- a window of this Mac shown on the computer with the mouse ----
+    def window_at(self, x, y):
+        """(window number, bounds) of the front normal window at (x, y), or None."""
+        own = os.getpid()
+        info = Q.CGWindowListCopyWindowInfo(
+            Q.kCGWindowListOptionOnScreenOnly | Q.kCGWindowListExcludeDesktopElements, Q.kCGNullWindowID)
+        for w in info or []:  # front to back
+            if w.get("kCGWindowLayer") != 0 or w.get("kCGWindowOwnerPID") == own:
+                continue
+            b = _bounds(w)
+            if b and b[0] <= x < b[2] and b[1] <= y < b[3]:
+                return int(w["kCGWindowNumber"]), b
+        return None
+
+    def window_bounds(self, wid):
+        info = Q.CGWindowListCopyWindowInfo(Q.kCGWindowListOptionIncludingWindow, wid)
+        return _bounds(info[0]) if info else None
+
+    def window_title(self, wid):
+        info = Q.CGWindowListCopyWindowInfo(Q.kCGWindowListOptionIncludingWindow, wid)
+        if not info:
+            return ""
+        owner, name = info[0].get("kCGWindowOwnerName") or "", info[0].get("kCGWindowName") or ""
+        return "%s - %s" % (name, owner) if name and name != owner else owner
+
+    def can_capture_screen(self, ask=False):
+        """Screen Recording permission (needed to send a window's picture)."""
+        if not hasattr(Q, "CGPreflightScreenCaptureAccess"):
+            return True
+        if Q.CGPreflightScreenCaptureAccess():
+            return True
+        if ask:
+            Q.CGRequestScreenCaptureAccess()
+        return False
+
+    def capture_window(self, wid, max_width=1920, quality=70):
+        """(jpeg bytes, (left, top, right, bottom) in points), or None if it is gone."""
+        import io
+        from PIL import Image
+        bounds = self.window_bounds(wid)
+        if not bounds:
+            return None
+        w, h = int(bounds[2] - bounds[0]), int(bounds[3] - bounds[1])
+        if w > max_width:
+            w, h = max_width, max(1, round(h * max_width / w))
+        img = _sck_capture(wid, w, h)  # fast (macOS 14+)
+        if img is None:
+            # The old way: on new macOS versions about one picture per second.
+            img = Q.CGWindowListCreateImage(Q.CGRectNull, Q.kCGWindowListOptionIncludingWindow, wid,
+                                            Q.kCGWindowImageBoundsIgnoreFraming | Q.kCGWindowImageNominalResolution)
+        if img is None or Q.CGImageGetWidth(img) == 0:
+            return None
+        # Draw into a buffer with a known pixel layout (BGRX), scaling on the way.
+        ctx = Q.CGBitmapContextCreate(None, w, h, 8, w * 4, Q.CGColorSpaceCreateDeviceRGB(),
+                                      Q.kCGImageAlphaNoneSkipFirst | Q.kCGBitmapByteOrder32Little)
+        Q.CGContextSetInterpolationQuality(ctx, Q.kCGInterpolationMedium)
+        Q.CGContextDrawImage(ctx, Q.CGRectMake(0, 0, w, h), img)
+        data = Q.CGDataProviderCopyData(Q.CGImageGetDataProvider(Q.CGBitmapContextCreateImage(ctx)))
+        pic = Image.frombuffer("RGB", (w, h), bytes(data), "raw", "BGRX", w * 4, 1)
+        out = io.BytesIO()
+        pic.save(out, "JPEG", quality=quality)
+        return out.getvalue(), bounds
 
     def start_capture(self, handler):
         self.handler = handler

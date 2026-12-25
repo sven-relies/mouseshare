@@ -14,7 +14,7 @@ import threading
 import time
 
 APP_NAME = "mouseshare"
-VERSION = "1.8.1"
+VERSION = "1.9.0"
 HOMEPAGE = "https://github.com/sven-relies/mouseshare"
 FROZEN = getattr(sys, "frozen", False)
 INSTANCE_PORT = 24851  # localhost-only: keeps the app single and lets a 2nd launch show the window
@@ -1143,12 +1143,22 @@ class App:
                 viewer.close_all()
             return
         engine = self.engine
+        if viewer is not None and viewer.engine is not engine:
+            viewer.close_all()  # sharing was restarted (maybe in the other role)
+            viewer = None
         if viewer is None:
-            if not isinstance(engine, Client):
+            if engine is None:
                 return
             from mirror import MirrorViewer
-            viewer = self.mirror_view = MirrorViewer(self.root, lambda m: getattr(self.engine, "send", print)(m),
-                                                     title_suffix=" — mouseshare")
+            if isinstance(engine, Client):
+                viewer = MirrorViewer(self.root, engine.send, title_suffix=" — mouseshare")
+            else:  # windows of another computer, shown on the computer with the mouse
+                def focus(wid):
+                    engine.view_focus = wid
+                viewer = MirrorViewer(self.root, engine.to_window_owner, title_suffix=" — mouseshare",
+                                      with_input=True, on_focus=focus)
+            viewer.engine = engine
+            self.mirror_view = viewer
         try:
             viewer.handle(msg)
         except Exception:
@@ -1364,6 +1374,7 @@ class App:
             self.engine = Server(self.plat, c["edge"], key, c["port"], swap=c["swap"],
                                  invert_scroll=c["invert_scroll"], log=self.log, recv_dir=RECV_DIR,
                                  lock_sync=c["lock_sync"], layout=c["layout"], drag_share=c["drag_share"],
+                                 on_window=lambda msg: self.events.put(("window", msg)),
                                  on_layout=lambda lay: self.events.put(("layout", lay)),
                                  on_arrive=lambda: self.events.put(("arrive", None)))
         else:

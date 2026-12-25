@@ -1357,6 +1357,114 @@ class DragToOtherComputer(unittest.TestCase):
         self.assertEqual(self.s.p.edges, [(0, 0, 2, 900)])
 
 
+class WindowsFromTheOtherComputer(unittest.TestCase):
+    """A window on the Mac (left) dragged to the PC with the mouse."""
+
+    def setUp(self):
+        self.shown = []
+        self.s = Server(DragPlat(), "left", b"k" * 32, 0, recv_dir=tempfile.mkdtemp(),
+                        on_window=self.shown.append)
+        self.mac = add_peer(self.s, "mac", "left")
+        self.laptop = add_peer(self.s, "laptop", "right")
+        for peer in (self.mac, self.laptop):
+            peer.perms = dict(ALL_PERMS)
+
+    def test_holding_a_window_against_the_edge_asks_for_it(self):
+        s = self.s
+        self.assertTrue(s.on_move(0, 400, -5, 0))     # over to the Mac
+        self.assertIs(s.active, self.mac)
+        s.on_button("left", True)                     # grab a window there
+        s.on_move(0, 0, -300, 0)
+        s.on_move(0, 0, 2000, 0)                       # past its right edge: back to the PC side
+        self.assertIs(s.active, self.mac, "with the button held you stay on the Mac")
+        s._grab = (self.mac, time.time() - 1)
+        s.on_move(0, 0, 20, 0)
+        self.assertIsNone(s.active)
+        ts = [m["t"] for m in self.mac.link.msgs]
+        self.assertEqual(ts[-2:], ["win_grab", "leave"])
+
+    def test_shown_here_and_input_goes_back(self):
+        s = self.s
+        s._mirror_msg(self.mac, {"t": "win_open", "id": "abc123", "title": "Safari"})
+        s._mirror_msg(self.mac, {"t": "win_frame", "id": "abc123", "jpg": "", "rect": [0, 0, 10, 10]})
+        s._mirror_msg(self.laptop, {"t": "win_frame", "id": "abc123", "jpg": "x"})  # not its window
+        self.assertEqual([m["t"] for m in self.shown], ["win_open", "win_frame"])
+        s.to_window_owner({"t": "m", "id": "abc123", "x": 5, "y": 6})
+        s.to_window_owner({"t": "b", "id": "abc123", "b": "left", "d": True})
+        self.assertEqual(self.mac.link.msgs[-1], {"t": "b", "id": "abc123", "b": "left", "d": True})
+        self.assertEqual(self.laptop.link.msgs, [])
+        # typing in it
+        s.view_focus = "abc123"
+        self.assertTrue(s.on_key("lctrl", True))
+        self.assertTrue(s.on_key("c", True))
+        self.assertTrue(s.on_key("c", False))
+        self.assertTrue(s.on_key("lctrl", False))
+        self.assertFalse(s.on_key("lalt", True), "Alt stays here (Alt+Tab)")
+        self.assertFalse(s.on_key("lalt", False))
+        keys = [(m["k"], m["d"]) for m in self.mac.link.msgs if m["t"] == "k"]
+        self.assertEqual(keys, [("lcmd", True), ("c", True), ("c", False), ("lcmd", False)])
+        s.to_window_owner({"t": "win_close", "id": "abc123"})
+        self.assertEqual(s.remote_wins, {})
+        self.assertIsNone(s.view_focus)
+        self.assertFalse(s.on_key("c", True))
+
+    def test_refused_when_dragging_is_off_or_not_allowed(self):
+        s = self.s
+        s.drag_share = False
+        s._mirror_msg(self.mac, {"t": "win_open", "id": "abc", "title": "x"})
+        self.assertEqual(self.mac.link.msgs[-1], {"t": "win_close", "id": "abc"})
+        s.drag_share = True
+        self.laptop.perms["input"] = False
+        s._mirror_msg(self.laptop, {"t": "win_open", "id": "def", "title": "x"})
+        self.assertEqual(s.remote_wins, {})
+        self.assertEqual(self.shown, [])
+
+    def test_gone_when_the_computer_goes(self):
+        s = self.s
+        s._mirror_msg(self.mac, {"t": "win_open", "id": "abc", "title": "x"})
+        self.mac.chan = RecordingLink()
+        s._drop_locked(self.mac)
+        self.assertEqual(s.remote_wins, {})
+        self.assertEqual(self.shown[-1], {"t": "win_close", "id": "abc"})
+
+    def test_client_sends_the_window_you_moved(self):
+        class MacLike(FakePlat):
+            moved = True
+
+            def window_at(self, x, y):
+                return 9, (100, 100, 500, 400)
+
+            def window_bounds(self, wid):
+                return (130, 100, 530, 400) if self.moved else (100, 100, 500, 400)
+
+            def can_capture_screen(self, ask=False):
+                return True
+
+            def window_title(self, wid):
+                return "Safari"
+
+            def capture_window(self, wid):
+                return b"jpg", (130, 100, 530, 400)
+        p = MacLike()
+        c = Client(p, "127.0.0.1", 1, new_security(), log=lambda m: None, recv_dir=tempfile.mkdtemp())
+        link = RecordingLink()
+        c._press = p.window_at(0, 0)
+        p.moved = False
+        c._grab_window(link)
+        self.assertEqual(c.mirrors, {}, "a click without moving the window sends nothing")
+        p.moved = True
+        c._press = p.window_at(0, 0)
+        c._grab_window(link)
+        try:
+            (m,) = c.mirrors.values()
+            self.assertEqual(link.msgs[-1], {"t": "win_open", "id": m.id, "title": "Safari"})
+            frame = m._frame(link)
+            self.assertEqual(frame["rect"], [130, 100, 530, 400])
+        finally:
+            for m in c.mirrors.values():
+                m.stop(tell=False)
+
+
 class DroppedFiles(unittest.TestCase):
     def test_drop_flag_calls_on_drop_instead_of_clipboard(self):
         import base64

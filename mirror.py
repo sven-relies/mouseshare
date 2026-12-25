@@ -33,7 +33,10 @@ class MirrorSender:
             title = self.p.window_title(self.hwnd)
         except Exception:
             pass
-        self.peer.link.send({"t": "win_open", "id": self.id, "title": title[:200], "x": round(x), "y": round(y)})
+        msg = {"t": "win_open", "id": self.id, "title": title[:200]}
+        if x is not None:
+            msg["x"], msg["y"] = round(x), round(y)
+        self.peer.link.send(msg)
         threading.Thread(target=self._run, daemon=True).start()
 
     @property
@@ -65,7 +68,8 @@ class MirrorSender:
             self._stop.set()
             return {"t": "win_close", "id": self.id}  # the window is gone or minimised
         jpg, self.rect = res
-        return {"t": "win_frame", "id": self.id, "jpg": base64.b64encode(jpg).decode("ascii")}
+        return {"t": "win_frame", "id": self.id, "jpg": base64.b64encode(jpg).decode("ascii"),
+                "rect": [round(v) for v in self.rect]}
 
     def set_view(self, msg):
         try:
@@ -91,9 +95,14 @@ class MirrorSender:
 class MirrorViewer:
     """Tk side: one window per mirrored window. send(msg) goes to the server."""
 
-    def __init__(self, root, send, title_suffix=""):
+    def __init__(self, root, send, title_suffix="", with_input=False, on_focus=None):
         self.root = root
         self.send = send
+        # with_input: clicks, scrolling and moves in the copy are sent (as
+        # "m"/"b"/"s" with the id) to the computer the window belongs to. Used on
+        # the computer with the mouse; on the others the server routes input itself.
+        self.with_input = with_input
+        self.on_focus = on_focus  # callable(id or None): which copy has the keyboard
         self.suffix = title_suffix
         self.wins = {}
         self._latest = {}
@@ -105,6 +114,9 @@ class MirrorViewer:
             self._open(wid, msg)
         elif t == "win_frame" and wid in self.wins:
             self._latest[wid] = msg.get("jpg") or ""
+            rect = msg.get("rect")
+            if isinstance(rect, list) and len(rect) == 4 and all(isinstance(v, (int, float)) for v in rect):
+                self.wins[wid]["rect"] = rect
             if not self._scheduled:
                 self._scheduled = True
                 self.root.after_idle(self._render)
@@ -123,13 +135,51 @@ class MirrorViewer:
         label = tk.Label(top, borderwidth=0, highlightthickness=0, bg="black")
         label.pack(fill="both", expand=True)
         try:
-            x, y = int(msg.get("x", 100)), int(msg.get("y", 100))
+            if "x" in msg:
+                x, y = int(msg["x"]), int(msg["y"])
+            else:  # from another computer: where the mouse is here
+                x, y = self.root.winfo_pointerxy()
+                x -= 200
             top.geometry("+%d+%d" % (max(0, x - 60), max(0, y - 20)))
         except (TypeError, ValueError):
             pass
         top.protocol("WM_DELETE_WINDOW", lambda: self._close(wid, tell=True))
         top.bind("<Configure>", lambda e: self._report(wid))
-        self.wins[wid] = {"top": top, "label": label, "photo": None, "size": None}
+        self.wins[wid] = {"top": top, "label": label, "photo": None, "size": None, "rect": None}
+        if self.with_input:
+            label.bind("<Motion>", lambda e: self._mouse(wid, e, None))
+            label.bind("<ButtonPress>", lambda e: self._mouse(wid, e, True))
+            label.bind("<ButtonRelease>", lambda e: self._mouse(wid, e, False))
+            label.bind("<MouseWheel>", lambda e: self._wheel(wid, e))
+            top.bind("<FocusIn>", lambda e: self.on_focus and self.on_focus(wid))
+            top.bind("<FocusOut>", lambda e: self.on_focus and self.on_focus(None))
+
+    def _point(self, wid, e):
+        """Point on the label -> point on the real window over there."""
+        w = self.wins.get(wid)
+        if not w or not w["rect"] or not w["size"]:
+            return None
+        lw, lh = max(1, w["label"].winfo_width()), max(1, w["label"].winfo_height())
+        fx, fy = min(max(e.x / lw, 0.0), 0.999), min(max(e.y / lh, 0.0), 0.999)
+        l, t, r, b = w["rect"]
+        return round(l + fx * (r - l)), round(t + fy * (b - t))
+
+    def _mouse(self, wid, e, down):
+        pt = self._point(wid, e)
+        if not pt:
+            return
+        self.send({"t": "m", "id": wid, "x": pt[0], "y": pt[1]})
+        if down is not None:
+            aqua = self.root.tk.call("tk", "windowingsystem") == "aqua"  # Mac Tk: 2 is the right button
+            button = {1: "left", 2: "right" if aqua else "middle", 3: "middle" if aqua else "right"}.get(e.num)
+            if button:
+                self.send({"t": "b", "id": wid, "b": button, "d": down})
+
+    def _wheel(self, wid, e):
+        pt = self._point(wid, e)
+        if pt:
+            self.send({"t": "m", "id": wid, "x": pt[0], "y": pt[1]})
+            self.send({"t": "s", "id": wid, "dx": 0, "dy": e.delta})
 
     def _close(self, wid, tell):
         w = self.wins.pop(wid, None)
