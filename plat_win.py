@@ -105,6 +105,15 @@ class WNDCLASSEXW(ctypes.Structure):
 
 user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
 user32.RegisterClassExW.restype = W.ATOM
+user32.UnregisterClassW.argtypes = [W.LPCWSTR, W.HINSTANCE]
+
+
+def _register_class(wc):
+    """(Re)registers a window class. After Stop and Start the old class still
+    exists and points to a callback that is gone: replace it."""
+    user32.UnregisterClassW(wc.lpszClassName, wc.hInstance)
+    if not user32.RegisterClassExW(ctypes.byref(wc)):
+        raise OSError("RegisterClassExW %d" % ctypes.get_last_error())
 user32.CreateWindowExW.argtypes = [W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD, ctypes.c_int, ctypes.c_int,
                                    ctypes.c_int, ctypes.c_int, W.HWND, W.HMENU, W.HINSTANCE, W.LPVOID]
 user32.CreateWindowExW.restype = W.HWND
@@ -462,8 +471,7 @@ class WinPlatform:
         wc.hInstance = hmod
         wc.hCursor = self._blank
         wc.lpszClassName = "mouseshareCursorCover"
-        if not user32.RegisterClassExW(ctypes.byref(wc)):
-            raise OSError("RegisterClassExW %d" % ctypes.get_last_error())
+        _register_class(wc)
         ex = 0x00000008 | 0x00000080 | 0x00080000 | 0x08000000  # TOPMOST|TOOLWINDOW|LAYERED|NOACTIVATE
         hwnd = user32.CreateWindowExW(ex, "mouseshareCursorCover", "", 0x80000000,  # WS_POPUP
                                       0, 0, 1, 1, None, None, hmod, None)
@@ -500,7 +508,7 @@ class WinPlatform:
         wc.lpfnWndProc = self._strip_proc
         wc.hInstance = hmod
         wc.lpszClassName = "mouseshareDropStrip"
-        user32.RegisterClassExW(ctypes.byref(wc))
+        _register_class(wc)
         self._hmod = hmod
         self._make_strips()
 

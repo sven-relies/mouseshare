@@ -1481,6 +1481,7 @@ class WindowsDrag(unittest.TestCase):
         p.start_capture(H())
         try:
             self.assertIsNotNone(p._drop, "drop target not created")
+            self.assertIsNotNone(p._cover, "cursor cover not created on a second start")
             p.set_drag_edges([(0, 0, 2, 300)])
             for _ in range(50):
                 if p._strips:
