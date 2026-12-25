@@ -138,7 +138,7 @@ class Server:
 
     def __init__(self, plat, edge, sec, port, swap=True, invert_scroll=False, log=print,
                  recv_dir=None, discoverable=True, lock_sync=True, layout=None, on_layout=None,
-                 on_arrive=None, drag_share=True):
+                 on_arrive=None, drag_share=True, on_window=None):
         self.p = plat
         self.log = log
         self._stop = threading.Event()
@@ -174,6 +174,12 @@ class Server:
         self.mirrors = {}         # id -> MirrorSender: windows shown on another computer
         self._mirror_keys = None  # the mirrored window you clicked in: typing goes there
         self._mirror_press = {}   # button -> MirrorSender it was pressed in
+        # the other way: windows of another computer shown here
+        self.on_window = on_window  # callable(msg) for win_open/win_frame/win_close, any thread
+        self.remote_wins = {}       # window id -> Peer it belongs to
+        self.view_focus = None      # id of such a window that has the keyboard focus here
+        self._view_keys = set()     # keys pressed into it (their release goes there too)
+        self._grab = None           # (peer, since): a window held against the edge over there
 
     # ---- network ----
     def run(self):
@@ -334,7 +340,7 @@ class Server:
                 msg = chan.recv()
                 if msg.get("t") in ("lock", "wake") and not perms.get("session"):
                     continue  # this computer may not lock or wake the others
-                if msg.get("t") in ("win_rect", "win_close"):
+                if msg.get("t") in ("win_rect", "win_close", "win_open", "win_frame"):
                     self._mirror_msg(peer, msg)
                     continue
                 if msg.get("t") == "lock" and not self.lock_was_deliberate(peer):
@@ -363,6 +369,11 @@ class Server:
             if m.peer is peer:
                 m.stop(tell=False)
                 del self.mirrors[wid]
+        for wid, p in list(self.remote_wins.items()):
+            if p is peer:
+                del self.remote_wins[wid]
+                if self.on_window:
+                    self.on_window({"t": "win_close", "id": wid})
         if self.session:
             self.session.detach(peer.link)
         peer.link.close()
@@ -476,6 +487,12 @@ class Server:
                 if out:
                     self._leave_locked(*out)
                     return True
+            elif self.remote_buttons == {"left"} and self.drag_share and not self._mirror_press:
+                out = self._exit_point()
+                if out and self._grab_window_locked(out):
+                    return True
+                if not out:
+                    self._grab = None
             self.vx, self.vy = geo.clamp(self.active.screens, self.vx, self.vy, prev)
             self._send({"t": "m", "x": round(self.vx), "y": round(self.vy)})
             m, pt = self._mirror_target()
@@ -549,6 +566,8 @@ class Server:
             if not down and name in self.remote_keys:
                 self.remote_keys.discard(name)  # the other computer released it on "leave"
                 return True
+            if self._view_key_locked(name, down):
+                return True
             (self.local_keys.add if down else self.local_keys.discard)(name)
             return False
 
@@ -608,6 +627,20 @@ class Server:
         self._dwell = None
         return False
 
+    def _grab_window_locked(self, out):
+        """Holding the left button, pushed past the edge back to this screen for
+        DRAG_DWELL seconds: the window you move over there is shown here."""
+        peer, now = self.active, time.time()
+        if not self._grab or self._grab[0] is not peer:
+            self._grab = (peer, now)
+            return False
+        if now - self._grab[1] < DRAG_DWELL:
+            return False
+        self._grab = None
+        peer.link.send({"t": "win_grab"})  # before "leave": that releases the button there
+        self._leave_locked(*out)
+        return True
+
     def _drop_drag_locked(self):
         drag, self._drag = self._drag, None
         self.local_buttons.discard("left")
@@ -632,8 +665,12 @@ class Server:
         self.log(T("Venster op %s getoond. Klikken en typen erin gaat naar het echte venster hier.") % peer.name)
 
     def _mirror_msg(self, peer, msg):
+        wid = str(msg.get("id", ""))[:32]
+        if msg["t"] in ("win_open", "win_frame") or wid in self.remote_wins:
+            self._remote_window(peer, wid, msg)
+            return
         with self.lock:
-            m = self.mirrors.get(str(msg.get("id", "")))
+            m = self.mirrors.get(wid)
             if not m or m.peer is not peer:
                 return  # only the computer it was sent to can move or close it
             if msg["t"] == "win_rect":
@@ -643,6 +680,60 @@ class Server:
                 del self.mirrors[m.id]
                 if self._mirror_keys is m:
                     self._mirror_keys = None
+
+    # ---- windows of another computer, shown here (see mirror.py) ----
+    def _remote_window(self, peer, wid, msg):
+        with self.lock:
+            owner = self.remote_wins.get(wid)
+            if owner is not None and owner is not peer:
+                return  # an id of another computer's window
+            if msg["t"] == "win_open":
+                if not self.drag_share or not peer.perms.get("input") or not wid.isalnum():
+                    peer.link.send({"t": "win_close", "id": wid})
+                    return
+                if sum(1 for p in self.remote_wins.values() if p is peer) >= MAX_MIRRORS:
+                    peer.link.send({"t": "win_close", "id": wid})
+                    return
+                self.remote_wins[wid] = peer
+                self.log(T("Venster van %s hier getoond. Klikken en typen erin gaat naar %s.") % (peer.name, peer.name))
+            elif owner is None:
+                return
+            elif msg["t"] == "win_close":
+                del self.remote_wins[wid]
+                if self.view_focus == wid:
+                    self.view_focus = None
+        if self.on_window:
+            self.on_window(dict(msg, id=wid))
+
+    def to_window_owner(self, msg):
+        """From a shown window (its id in msg): to the computer it belongs to."""
+        wid = str(msg.get("id", ""))
+        with self.lock:
+            peer = self.remote_wins.get(wid)
+            if peer is None:
+                return
+            if msg.get("t") == "win_close":
+                del self.remote_wins[wid]
+                if self.view_focus == wid:
+                    self.view_focus = None
+            peer.link.send(msg)
+
+    def _view_key_locked(self, name, down):
+        """Typing in a shown window of another computer: the keys go there.
+        Alt and the Windows key stay here (Alt+Tab, the Start menu)."""
+        if name is None:
+            return False
+        peer = self.remote_wins.get(self.view_focus) if self.view_focus else None
+        if not down and name in self._view_keys:
+            self._view_keys.discard(name)
+            if peer:
+                peer.link.send({"t": "k", "k": peer.keymap.get(name, name), "d": False})
+            return True
+        if not down or peer is None or name in ("lalt", "ralt", "lcmd", "rcmd") or name in self.local_keys:
+            return False
+        self._view_keys.add(name)
+        peer.link.send({"t": "k", "k": peer.keymap.get(name, name), "d": True})
+        return True
 
     def _mirror_target(self, release=None):
         """(mirror, point on the real window) under the cursor on the other
@@ -702,6 +793,9 @@ class Client:
         self.clip.on_drop = self._dropped
         self.on_window = on_window  # mirrored windows from the server: callable(msg), any thread
         self._link = None
+        self._pos = (0, 0)      # where the server put our cursor
+        self._press = None      # (window, bounds) under the cursor when the left button went down
+        self.mirrors = {}       # id -> MirrorSender: our windows shown on the server
         self.fp = None  # fingerprint of the server we are connected to
         self.perms = {}
         self.pair_requested = False  # you asked to pair with a new server
@@ -724,6 +818,31 @@ class Client:
         link = self._link
         if link and self.connected:
             link.send(msg)
+
+    def _grab_window(self, link):
+        """The server says: the window you are moving goes to my screen."""
+        press, self._press = self._press, None
+        if not press or not hasattr(self.p, "capture_window"):
+            return
+        wid, before = press
+        now = self.p.window_bounds(wid)
+        if not now or now == before:
+            return  # not moved: you were dragging something else (text, a file)
+        if not self.p.can_capture_screen(ask=True):
+            self.log(T("Geef mouseshare toestemming voor Schermopname om vensters naar %s te slepen "
+                       "(Systeeminstellingen > Privacy en beveiliging).") % (self.peer_name or "?"))
+            return
+        for k, m in list(self.mirrors.items()):
+            if m.stopped or m.hwnd == wid:
+                m.stop()
+                del self.mirrors[k]
+        while len(self.mirrors) >= MAX_MIRRORS:
+            self.mirrors.pop(next(iter(self.mirrors))).stop()
+        import types
+        m = MirrorSender(self.p, types.SimpleNamespace(link=link), wid, uuid.uuid4().hex[:12], self.log)
+        self.mirrors[m.id] = m
+        m.start(None, None)
+        self.log(T("Venster op %s getoond.") % (self.peer_name or "?"))
 
     def _dropped(self, paths):
         """Files dragged over from the server: put them where you are working."""
@@ -843,20 +962,27 @@ class Client:
                 while True:
                     msg = chan.recv()
                     t = msg.get("t")
-                    if t in ("m", "b", "s", "k", "enter", "win_open", "win_frame", "win_close") \
+                    if t in ("m", "b", "s", "k", "enter", "win_open", "win_frame", "win_close", "win_grab") \
                             and not allow_input:
                         continue  # this server may not control this computer
                     if t in ("lock", "wake") and not perms.get("session"):
                         continue
                     if t == "m":
+                        self._pos = (msg["x"], msg["y"])
                         inj.move(msg["x"], msg["y"])
                     elif t == "b":
+                        if msg["b"] == "left" and msg["d"] and hasattr(self.p, "window_at"):
+                            try:
+                                self._press = self.p.window_at(*self._pos)
+                            except Exception as e:
+                                print("venster zoeken mislukt: %r" % e)
                         inj.button(msg["b"], msg["d"])
                     elif t == "s":
                         inj.scroll(msg["dx"], msg["dy"])
                     elif t == "k":
                         inj.key(msg["k"], msg["d"])
                     elif t == "enter":
+                        self._pos = (msg["x"], msg["y"])
                         if msg.get("clip"):  # sent inline by version 1.0 servers
                             self.clip.handle({"t": "clip", "text": msg["clip"]})
                         inj.move(msg["x"], msg["y"])
@@ -865,6 +991,10 @@ class Client:
                     elif t == "leave":
                         inj.release_all()
                         link.send(self.clip.push)
+                    elif t == "win_grab":
+                        self._grab_window(link)
+                    elif t == "win_close" and str(msg.get("id")) in self.mirrors:
+                        self.mirrors.pop(str(msg.get("id"))).stop(tell=False)  # closed over there
                     elif t in ("win_open", "win_frame", "win_close"):
                         if self.on_window:
                             self.on_window(msg)
@@ -886,6 +1016,9 @@ class Client:
             finally:
                 self.connected = False
                 self._link = None
+                for m in self.mirrors.values():
+                    m.stop(tell=False)
+                self.mirrors.clear()
                 if self.on_window:
                     self.on_window({"t": "disconnected"})
                 inj.release_all()
