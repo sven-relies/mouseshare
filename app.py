@@ -14,7 +14,7 @@ import threading
 import time
 
 APP_NAME = "mouseshare"
-VERSION = "1.8.0"
+VERSION = "1.8.1"
 HOMEPAGE = "https://github.com/sven-relies/mouseshare"
 FROZEN = getattr(sys, "frozen", False)
 INSTANCE_PORT = 24851  # localhost-only: keeps the app single and lets a 2nd launch show the window
@@ -1532,6 +1532,25 @@ def main():
                     ImageGrab.grab((px - 90, py - 90, px + 90, py + 90)).save(path.replace(".png", "-ring.png"))
                 except Exception as e:
                     print("ring-schermafbeelding mislukt: %r" % e)
+        # dragged windows: make a frame (Windows: of our own window) and show it
+        import base64
+        import io as _io
+        from PIL import Image
+        from mirror import MirrorViewer
+        if sys.platform == "win32":
+            import win_drag
+            jpg, _rect = win_drag.capture(int(root.wm_frame(), 16))
+        else:
+            b = _io.BytesIO()
+            Image.new("RGB", (64, 48), (20, 120, 200)).save(b, "JPEG")
+            jpg = b.getvalue()
+        viewer = MirrorViewer(root, lambda m: None)
+        viewer.handle({"t": "win_open", "id": "smoke", "title": "test", "x": 50, "y": 50})
+        viewer.handle({"t": "win_frame", "id": "smoke", "jpg": base64.b64encode(jpg).decode()})
+        for _ in range(5):
+            root.update()
+        print("venster slepen: beeld", viewer.wins["smoke"]["size"])
+        viewer.close_all()
         tray = create_tray(resource_dir(), lambda: None, lambda: None, lambda: None)
         print("tray:", type(tray).__name__ if tray else "GEEN")
         if tray:
