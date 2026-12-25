@@ -4,6 +4,7 @@ Pure ctypes: no extra packages needed on Windows.
 """
 
 import ctypes
+import os
 import threading
 import time
 import traceback
@@ -12,6 +13,7 @@ from ctypes import wintypes as W
 from imagefmt import dib_to_png as _dib_to_png, png_to_dib as _png_to_dib
 from keymap import NAME_TO_WIN, WIN_TO_NAME, WIN_VK_EXTENDED, WIN_VK_KEYS, WIN_VK_TO_NAME
 from i18n import T
+import win_drag
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -103,6 +105,15 @@ class WNDCLASSEXW(ctypes.Structure):
 
 user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
 user32.RegisterClassExW.restype = W.ATOM
+user32.UnregisterClassW.argtypes = [W.LPCWSTR, W.HINSTANCE]
+
+
+def _register_class(wc):
+    """(Re)registers a window class. After Stop and Start the old class still
+    exists and points to a callback that is gone: replace it."""
+    user32.UnregisterClassW(wc.lpszClassName, wc.hInstance)
+    if not user32.RegisterClassExW(ctypes.byref(wc)):
+        raise OSError("RegisterClassExW %d" % ctypes.get_last_error())
 user32.CreateWindowExW.argtypes = [W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD, ctypes.c_int, ctypes.c_int,
                                    ctypes.c_int, ctypes.c_int, W.HWND, W.HMENU, W.HINSTANCE, W.LPVOID]
 user32.CreateWindowExW.restype = W.HWND
@@ -166,6 +177,7 @@ kernel32.GlobalSize.restype = ctypes.c_size_t
 WH_KEYBOARD_LL, WH_MOUSE_LL = 13, 14
 WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x100, 0x101, 0x104, 0x105
 WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOUSEHWHEEL = 0x200, 0x20A, 0x20E
+WM_APP_STRIPS = 0x8001  # thread message: rebuild the drop strips
 WM_XBUTTONDOWN, WM_XBUTTONUP = 0x20B, 0x20C
 BUTTON_MSGS = {
     0x201: ("left", True), 0x202: ("left", False),
@@ -243,6 +255,10 @@ class WinPlatform:
         self._error = None
         self.hide_cursor = True
         self._cover = None  # tiny invisible window with a blank cursor
+        self._drop = None   # OLE drop target on the strips along shared edges
+        self._strips = []
+        self._strip_rects = []
+        self._base = None   # where the cursor is while it clicks in a mirrored window
 
     # ---- general ----
     def screen_bounds(self):
@@ -418,13 +434,22 @@ class WinPlatform:
         except Exception:
             traceback.print_exc()  # hiding the cursor is optional
             self._cover = None
+        try:
+            self._init_drag(hmod)
+        except Exception:
+            traceback.print_exc()  # dragging to other computers is optional
+            self._drop = None
         ready.set()
         msg = W.MSG()
         try:
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.hWnd is None and msg.message == WM_APP_STRIPS:
+                    self._make_strips()
+                    continue
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
         finally:
+            self._destroy_strips()
             user32.UnhookWindowsHookEx(mh)
             user32.UnhookWindowsHookEx(kh)
             if self._cover:
@@ -446,8 +471,7 @@ class WinPlatform:
         wc.hInstance = hmod
         wc.hCursor = self._blank
         wc.lpszClassName = "mouseshareCursorCover"
-        if not user32.RegisterClassExW(ctypes.byref(wc)):
-            raise OSError("RegisterClassExW %d" % ctypes.get_last_error())
+        _register_class(wc)
         ex = 0x00000008 | 0x00000080 | 0x00080000 | 0x08000000  # TOPMOST|TOOLWINDOW|LAYERED|NOACTIVATE
         hwnd = user32.CreateWindowExW(ex, "mouseshareCursorCover", "", 0x80000000,  # WS_POPUP
                                       0, 0, 1, 1, None, None, hmod, None)
@@ -473,6 +497,139 @@ class WinPlatform:
         if self._cover:
             # Async: this may run on the network thread while the hook thread waits for a lock.
             user32.ShowWindowAsync(self._cover, 0)  # SW_HIDE
+
+    # ---- dragging files and windows to another computer (see win_drag.py) ----
+    def _init_drag(self, hmod):
+        win_drag.ole32.OleInitialize(None)  # this thread becomes a COM apartment: drop targets live here
+        self._drop = win_drag.DropTarget()
+        self._strip_proc = WNDPROC(lambda hwnd, m, wp, lp: user32.DefWindowProcW(hwnd, m, wp, lp))
+        wc = WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        wc.lpfnWndProc = self._strip_proc
+        wc.hInstance = hmod
+        wc.lpszClassName = "mouseshareDropStrip"
+        _register_class(wc)
+        self._hmod = hmod
+        self._make_strips()
+
+    def set_drag_edges(self, rects):
+        """Screen strips (x0, y0, x1, y1) where another computer sits; any thread."""
+        self._strip_rects = [tuple(int(v) for v in r) for r in rects]
+        tid = getattr(self, "_tid", None)
+        if tid:
+            user32.PostThreadMessageW(tid, WM_APP_STRIPS, 0, 0)
+
+    def _make_strips(self):
+        self._destroy_strips()
+        if not getattr(self, "_drop", None):
+            return
+        ex = 0x00000008 | 0x00000080 | 0x00080000 | 0x08000000  # TOPMOST|TOOLWINDOW|LAYERED|NOACTIVATE
+        for x0, y0, x1, y1 in getattr(self, "_strip_rects", []):
+            hwnd = user32.CreateWindowExW(ex, "mouseshareDropStrip", "", 0x80000000,
+                                          x0, y0, max(1, x1 - x0), max(1, y1 - y0), None, None, self._hmod, None)
+            if hwnd:
+                user32.SetLayeredWindowAttributes(hwnd, 0, 1, 0x2)  # invisible, but still a drop target
+                win_drag.ole32.RegisterDragDrop(hwnd, self._drop.ptr)
+                self._strips.append(hwnd)
+
+    def _destroy_strips(self):
+        for hwnd in getattr(self, "_strips", []):
+            win_drag.ole32.RevokeDragDrop(hwnd)
+            user32.DestroyWindow(hwnd)
+        self._strips = []
+
+    def _show_strips(self, show):
+        for hwnd in getattr(self, "_strips", []):
+            user32.SetWindowPos(hwnd, W.HWND(-1), 0, 0, 0, 0,
+                                0x0001 | 0x0002 | 0x0010 | (0x0040 if show else 0x0080))
+        if not show and getattr(self, "_drop", None):
+            self._drop.files = None
+
+    def dragged_files(self):
+        drop = getattr(self, "_drop", None)
+        return list(drop.files) if drop and drop.files else None
+
+    def moving_window(self):
+        return win_drag.moving_window()
+
+    def _tap(self, vk):
+        for up in (0, 2):  # KEYEVENTF_KEYUP
+            inp = INPUT(type=1)
+            inp.ki = KEYBDINPUT(vk, 0, up, 0, win_drag.OUR_INPUT)
+            user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+    def cancel_drag(self):
+        """Escape: Explorer stops dragging, a moved window goes back where it was."""
+        self._tap(0x1B)
+        if getattr(self, "_drop", None):
+            self._drop.files = None
+
+    def capture_window(self, hwnd):
+        return win_drag.capture(hwnd)
+
+    def window_title(self, hwnd):
+        return win_drag.window_title(hwnd)
+
+    # Clicks on a mirrored window are real clicks here: many programs (Chrome,
+    # Tk, ...) ignore posted mouse messages and look at the real button state.
+    # The hidden cursor jumps to that point of the real window, clicks, and goes
+    # back to its parking spot once no button is held.
+    def _abs_move(self, x, y, flags=0, data=0):
+        vx, vy, vx2, vy2 = _virtual_bounds()
+        nx = int(round((x - vx) * 65535.0 / max(1, vx2 - vx - 1)))
+        ny = int(round((y - vy) * 65535.0 / max(1, vy2 - vy - 1)))
+        inp = INPUT(type=0)
+        inp.mi = MOUSEINPUT(nx, ny, data & 0xFFFFFFFF,
+                            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | flags,
+                            0, win_drag.OUR_INPUT)
+        return inp
+
+    def _inject(self, *inputs):
+        arr = (INPUT * len(inputs))(*inputs)
+        user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
+
+    def _go_to(self, x, y):
+        if self.frozen and self._base is None:
+            self._hide_cover()  # the blank-cursor window must not catch the click
+        self._base = (int(x), int(y))
+
+    def _go_back(self):
+        if self._base is None:
+            return
+        self._base = None
+        if self.frozen:
+            self._inject(self._abs_move(*self.frozen))
+            self._show_cover(*self.frozen)
+
+    def window_mouse(self, hwnd, x, y, button=None, down=None, held=()):
+        x, y = int(x), int(y)
+        if button is None:  # a move: only while dragging inside the window
+            if held:
+                self._go_to(x, y)
+                self._inject(self._abs_move(x, y))
+            return
+        if button not in BUTTON_FLAGS:
+            return
+        down_flag, up_flag, data = BUTTON_FLAGS[button]
+        self._go_to(x, y)
+        self._inject(self._abs_move(x, y, down_flag if down else up_flag, data))
+        if not down and not held:
+            self._go_back()
+
+    def window_wheel(self, hwnd, x, y, delta):
+        x, y = int(x), int(y)
+        away = self._base is None
+        self._go_to(x, y)
+        self._inject(self._abs_move(x, y, MOUSEEVENTF_WHEEL, int(delta)))
+        if away:
+            self._go_back()
+
+    def focus_window(self, hwnd):
+        user32.SetForegroundWindow(hwnd)  # the click itself also brings it to the front
+
+    def reveal(self, paths):
+        import subprocess
+        subprocess.Popen(["explorer", "/select,", os.path.normpath(paths[0])])
 
     def stop_capture(self):
         self.frozen = None
@@ -501,11 +658,14 @@ class WinPlatform:
         return user32.CallNextHookEx(None, code, wparam, lparam)
 
     def _mouse(self, msg, d):
+        if d.dwExtraInfo == win_drag.OUR_INPUT:
+            return False  # a click we make in a mirrored window
         h = self.handler
         if msg == WM_MOUSEMOVE:
             x, y = d.pt.x, d.pt.y
             frozen = self.frozen
             if frozen:
+                frozen = self._base or frozen  # parked on a mirrored window for a moment
                 dx, dy = x - frozen[0], y - frozen[1]
                 if dx == 0 and dy == 0:
                     return True
@@ -513,6 +673,8 @@ class WinPlatform:
             return h.on_move(x, y, 0, 0)
         if msg in BUTTON_MSGS:
             button, down = BUTTON_MSGS[msg]
+            if button == "left":
+                self._show_strips(down)
             return h.on_button(button, down)
         if msg in (WM_XBUTTONDOWN, WM_XBUTTONUP):
             which = (d.mouseData >> 16) & 0xFFFF
@@ -525,6 +687,8 @@ class WinPlatform:
         return h.is_remote()
 
     def _key(self, msg, d):
+        if d.dwExtraInfo == win_drag.OUR_INPUT:
+            return False  # injected by us (Escape to end a drag, Alt to focus a window)
         down = msg in (WM_KEYDOWN, WM_SYSKEYDOWN)
         ext = bool(d.flags & 0x1)
         name = (
@@ -548,6 +712,7 @@ class WinPlatform:
 
     def unfreeze_cursor(self, x, y):
         self.frozen = None
+        self._base = None
         self._hide_cover()
         user32.SetCursorPos(int(x), int(y))
 

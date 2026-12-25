@@ -14,7 +14,7 @@ import threading
 import time
 
 APP_NAME = "mouseshare"
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 HOMEPAGE = "https://github.com/sven-relies/mouseshare"
 FROZEN = getattr(sys, "frozen", False)
 INSTANCE_PORT = 24851  # localhost-only: keeps the app single and lets a 2nd launch show the window
@@ -82,7 +82,7 @@ EDGE_KEYS = ("right", "left", "top", "bottom")
 DEFAULTS = {"role": "server", "edge": "right", "host": "", "server_name": "", "swap": True,
             "invert_scroll": False, "hide_cursor": True, "key": "", "port": DEFAULT_PORT,
             "auto_update": True, "notifications": True, "lock_sync": True,
-            "layout": {}, "language": "auto", "highlight": True,
+            "layout": {}, "language": "auto", "highlight": True, "drag_share": True,
             # sharing was on when mouseshare last ran: switch it on again by itself
             # (after a restart, an update or logging in). Off only after you press Stop.
             "active": True}
@@ -503,6 +503,12 @@ class App:
         section(T("Algemeen"))
         self.lock_sync = tk.BooleanVar(value=c["lock_sync"])
         w = ttk.Checkbutton(p, text=T("Samen vergrendelen en wakker worden"), variable=self.lock_sync)
+        w.grid(row=row, column=0, columnspan=2, sticky="w")
+        self.inputs.append(w)
+        row += 1
+        self.drag_share = tk.BooleanVar(value=c["drag_share"])
+        w = ttk.Checkbutton(p, text=T("Bestanden en vensters naar een andere computer slepen (vanaf Windows)"),
+                            variable=self.drag_share)
         w.grid(row=row, column=0, columnspan=2, sticky="w")
         self.inputs.append(w)
         row += 1
@@ -1104,6 +1110,8 @@ class App:
                     self.update_btn.state(["!disabled"])
                     self.status.set(T("Update mislukt."))
                     messagebox.showerror(APP_NAME, T("Update downloaden mislukt: %s.") % data)
+                elif kind == "window":
+                    self._on_window(data)
                 elif kind == "show":
                     self.show()
                 elif kind == "toggle":
@@ -1126,6 +1134,26 @@ class App:
             self._refresh_state()
         self._draw_layout()
         self.root.after(30, self._poll)  # short: the arrival ring should appear right away
+
+    def _on_window(self, msg):
+        """A window of the computer with the mouse, shown here (see mirror.py)."""
+        viewer = getattr(self, "mirror_view", None)
+        if msg.get("t") == "disconnected":
+            if viewer:
+                viewer.close_all()
+            return
+        engine = self.engine
+        if viewer is None:
+            if not isinstance(engine, Client):
+                return
+            from mirror import MirrorViewer
+            viewer = self.mirror_view = MirrorViewer(self.root, lambda m: getattr(self.engine, "send", print)(m),
+                                                     title_suffix=" — mouseshare")
+        try:
+            viewer.handle(msg)
+        except Exception:
+            import traceback
+            traceback.print_exc()  # a broken frame or missing Pillow must not stop the app
 
     def _maybe_notify_lost(self, name):
         if self.engine and name not in self.peers and name in self.told:
@@ -1322,6 +1350,7 @@ class App:
         c["hide_cursor"] = self.hide_cursor.get()
         c["notifications"] = self.notifications.get()
         c["lock_sync"] = self.lock_sync.get()
+        c["drag_share"] = self.drag_share.get()
         save_config(c)
 
         missing = self.plat.ensure_permissions(capture=c["role"] == "server")
@@ -1334,7 +1363,7 @@ class App:
             self.plat.hide_cursor = c["hide_cursor"]
             self.engine = Server(self.plat, c["edge"], key, c["port"], swap=c["swap"],
                                  invert_scroll=c["invert_scroll"], log=self.log, recv_dir=RECV_DIR,
-                                 lock_sync=c["lock_sync"], layout=c["layout"],
+                                 lock_sync=c["lock_sync"], layout=c["layout"], drag_share=c["drag_share"],
                                  on_layout=lambda lay: self.events.put(("layout", lay)),
                                  on_arrive=lambda: self.events.put(("arrive", None)))
         else:
@@ -1344,6 +1373,7 @@ class App:
                                  server_name=c["server_name"] or None, recv_dir=RECV_DIR,
                                  finder=self.finder, lock_sync=c["lock_sync"],
                                  on_arrive=lambda: self.events.put(("arrive", None)),
+                                 on_window=lambda msg: self.events.put(("window", msg)),
                                  on_connected=lambda n, ip: self.events.put(("connected", (n, ip))))
             self.log(T("Zoekt %s...") % (c["host"] or c["server_name"] or T("de computer met de muis")))
         engine = self.engine

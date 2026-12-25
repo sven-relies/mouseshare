@@ -316,4 +316,9 @@ EN = {
     'ongeldige handtekening': 'invalid signature',
     'ongeldig bericht': 'invalid message',
     'te veel verbindingen tegelijk': 'too many connections at once',
+    '%d %s naar %s gesleept.': '%d %s dragged to %s.',
+    '%d %s neergezet in %s.': '%d %s placed in %s.',
+    'Venster op %s getoond. Klikken en typen erin gaat naar het echte venster hier.': 'Window shown on %s. Clicking and typing in it goes to the real window here.',
+    'Bestanden zijn te groot (%d MB, max %d MB): niet meegestuurd.': 'Files are too large (%d MB, max %d MB): not sent.',
+    'Bestanden en vensters naar een andere computer slepen (vanaf Windows)': 'Drag files and windows to another computer (from Windows)',
 }

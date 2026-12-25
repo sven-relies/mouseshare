@@ -136,6 +136,10 @@ def sent(srv, name="other"):
 class RecordingLink:
     def __init__(self):
         self.msgs = []
+        self.bulk = []
+
+    def add_bulk(self, iterator):
+        self.bulk.append(iterator)
 
     def send(self, msg):
         if isinstance(msg, dict):
@@ -1003,7 +1007,10 @@ class ArrivalRing(unittest.TestCase):
         ring.show()
         self.pump(0.1)
         self.assertTrue(u.IsWindowVisible(ring.hwnd))
-        self.assertEqual(u.GetForegroundWindow(), fg)  # focus stays where it was
+        now = u.GetForegroundWindow()
+        self.assertNotEqual(now, ring.hwnd)  # the ring never takes the focus
+        if fg:
+            self.assertEqual(now, fg)
         self.pump(0.8)
         self.assertFalse(u.IsWindowVisible(ring.hwnd))
 
@@ -1183,6 +1190,306 @@ class LinuxX11(unittest.TestCase):
         self.p.unfreeze_cursor(200, 200)
         time.sleep(0.2)
         self.assertEqual(self.pointer(), (200, 200))
+
+
+class DragPlat(FakePlat):
+    """A Windows-like platform that can drag files and windows."""
+
+    def __init__(self):
+        super().__init__("windows")
+        self.dragged = None
+        self.moving = None
+        self.calls = []
+        self.edges = None
+
+    def set_drag_edges(self, rects):
+        self.edges = rects
+
+    def dragged_files(self):
+        return self.dragged
+
+    def moving_window(self):
+        return self.moving
+
+    def cancel_drag(self):
+        self.calls.append(("cancel",))
+
+    def capture_window(self, hwnd):
+        return None
+
+    def window_title(self, hwnd):
+        return "Kladblok"
+
+    def window_mouse(self, hwnd, x, y, button=None, down=None, held=()):
+        self.calls.append(("mouse", hwnd, round(x), round(y), button, down))
+
+    def window_wheel(self, hwnd, x, y, delta):
+        self.calls.append(("wheel", hwnd, round(x), round(y), delta))
+
+    def focus_window(self, hwnd):
+        self.calls.append(("focus", hwnd))
+
+
+class DragToOtherComputer(unittest.TestCase):
+    """Left computer (Mac) and right computer (laptop), both connected."""
+
+    def setUp(self):
+        self.s = Server(DragPlat(), "right", b"k" * 32, 0, recv_dir=tempfile.mkdtemp())
+        self.mac = add_peer(self.s, "mac", "left")
+        self.laptop = add_peer(self.s, "laptop", "right")
+        for peer in (self.mac, self.laptop):
+            peer.perms = dict(ALL_PERMS)
+            peer.clip.allow_files = True
+        self.s._update_drag_edges()
+
+    def tearDown(self):
+        for m in list(self.s.mirrors.values()):
+            m.stop(tell=False)
+
+    def test_drop_strips_on_both_shared_edges(self):
+        self.assertEqual(sorted(self.s.p.edges), [(0, 0, 2, 900), (1438, 0, 1440, 900)])
+        self.s.drag_share = False
+        self.s._update_drag_edges()
+        self.assertEqual(self.s.p.edges, [])
+
+    def test_files_go_to_the_computer_at_that_edge(self):
+        d = tempfile.mkdtemp()
+        f = os.path.join(d, "rapport.txt")
+        with open(f, "w") as fh:
+            fh.write("hallo")
+        s = self.s
+        s.on_button("left", True)
+        self.assertFalse(s.on_move(0, 400, -5, 0))  # at the Mac's edge, Explorer not there yet
+        self.assertFalse(s.remote)
+        s.p.dragged = [f]
+        self.assertTrue(s.on_move(0, 400, -5, 0))
+        self.assertIs(s.active, self.mac)
+        self.assertIn(("cancel",), s.p.calls)
+        self.assertEqual(self.mac.link.msgs[-1], {"t": "drag", "count": 1})
+        s.on_move(0, 400, -300, 20)
+        self.assertFalse(s.on_button("left", False), "the release must reach Windows (it saw the press)")
+        self.assertEqual(s.local_buttons, set())
+        self.assertEqual(self.laptop.link.bulk, [])
+        msgs = list(self.mac.link.bulk[0])
+        self.assertEqual(msgs[0]["t"], "files")
+        self.assertTrue(msgs[0]["drop"])
+        self.assertEqual(msgs[0]["tops"], ["rapport.txt"])
+        self.assertNotIn("b", [m["t"] for m in self.mac.link.msgs], "no click on the Mac")
+
+    def test_files_need_the_files_permission(self):
+        self.laptop.perms["files"] = False
+        s = self.s
+        s.on_button("left", True)
+        s.p.dragged = ["/tmp/x"]
+        self.assertFalse(s.on_move(1439, 400, 5, 0))
+        self.assertFalse(s.remote)
+
+    def test_plain_drag_still_does_not_switch(self):
+        s = self.s
+        s.on_button("left", True)
+        for _ in range(3):
+            self.assertFalse(s.on_move(1439, 400, 5, 0))
+        self.assertFalse(s.remote)
+
+    def mirror_on_laptop(self):
+        s = self.s
+        s.on_button("left", True)
+        s.p.moving = 77
+        self.assertFalse(s.on_move(1439, 400, 5, 0))  # starts the dwell
+        self.assertFalse(s.remote)
+        s._dwell = (s._dwell[0], s._dwell[1], time.time() - 1)
+        self.assertTrue(s.on_move(1439, 400, 5, 0))
+        self.assertIs(s.active, self.laptop)
+        self.assertFalse(s.on_button("left", False))
+        (m,) = s.mirrors.values()
+        self.assertEqual(self.laptop.link.msgs[-1]["t"], "win_open")
+        self.assertEqual(self.laptop.link.msgs[-1]["title"], "Kladblok")
+        m.rect = (100, 100, 500, 400)    # the real window on the PC
+        s._mirror_msg(self.laptop, {"t": "win_rect", "id": m.id, "x": 1000, "y": 200, "w": 200, "h": 150})
+        return m
+
+    def test_window_held_at_edge_is_mirrored(self):
+        m = self.mirror_on_laptop()
+        self.assertEqual(m.view, (1000.0, 200.0, 200.0, 150.0))
+        self.assertEqual(m.peer, self.laptop)
+        # only the computer it was sent to may move or close it
+        self.s._mirror_msg(self.mac, {"t": "win_close", "id": m.id})
+        self.assertIn(m.id, self.s.mirrors)
+
+    def test_clicks_scroll_and_keys_in_the_mirror_go_to_the_real_window(self):
+        m = self.mirror_on_laptop()
+        s, calls = self.s, self.s.p.calls
+        s.vx, s.vy = 1100, 275  # middle of the copy on the laptop
+        del calls[:]
+        n = len(self.laptop.link.msgs)
+        self.assertTrue(s.on_button("left", True))
+        self.assertTrue(s.on_button("left", False))
+        self.assertEqual(calls, [("focus", 77), ("mouse", 77, 300, 250, "left", True),
+                                 ("mouse", 77, 300, 250, "left", False)])
+        self.assertTrue(s.on_scroll(0, -120))
+        self.assertEqual(calls[-1], ("wheel", 77, 300, 250, -120))
+        self.assertFalse(s.on_key("a", True), "typing goes to the real window here")
+        self.assertFalse(s.on_key("a", False))
+        self.assertEqual([x["t"] for x in self.laptop.link.msgs[n:]], [])
+        s.vx, s.vy = 50, 50  # click outside the copy: back to the laptop
+        self.assertTrue(s.on_button("left", True))
+        self.assertTrue(s.on_button("left", False))
+        self.assertTrue(s.on_key("a", True))
+        self.assertEqual([x["t"] for x in self.laptop.link.msgs[n:]], ["b", "b", "k"])
+
+    def test_closing_the_copy_or_dropping_the_computer_ends_the_mirror(self):
+        m = self.mirror_on_laptop()
+        self.s._mirror_msg(self.laptop, {"t": "win_close", "id": m.id})
+        self.assertEqual(self.s.mirrors, {})
+        self.s._leave_locked(700, 400)
+        m2 = self.mirror_on_laptop()
+        self.laptop.chan = RecordingLink()  # something to close
+        self.s._drop_locked(self.laptop)
+        self.assertTrue(m2.stopped)
+        self.assertEqual(self.s.mirrors, {})
+        self.assertEqual(self.s.p.edges, [(0, 0, 2, 900)])
+
+
+class DroppedFiles(unittest.TestCase):
+    def test_drop_flag_calls_on_drop_instead_of_clipboard(self):
+        import base64
+        p = FakePlat()
+        c = linkmod.ClipSync(p, tempfile.mkdtemp(), lambda m: None, allow_files=True)
+        got = []
+        c.on_drop = got.append
+        c.handle({"t": "files", "id": "abc", "size": 2, "tops": ["a.txt"], "drop": True})
+        c.handle({"t": "file", "id": "abc", "path": "a.txt", "size": 2})
+        c.handle({"t": "chunk", "id": "abc", "data": base64.b64encode(b"hi").decode()})
+        c.handle({"t": "files_end", "id": "abc"})
+        self.assertEqual(p.files, [])
+        self.assertEqual(len(got), 1)
+        with open(got[0][0], "rb") as f:
+            self.assertEqual(f.read(), b"hi")
+
+    def test_placing_never_overwrites(self):
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        for d in (src, dst):
+            with open(os.path.join(d, "a.txt"), "w") as f:
+                f.write(d)
+        os.mkdir(os.path.join(src, "map"))
+        placed = linkmod.place_files([os.path.join(src, "a.txt"), os.path.join(src, "map")], dst)
+        self.assertEqual([os.path.basename(x) for x in placed], ["a (2).txt", "map"])
+        with open(os.path.join(dst, "a.txt")) as f:
+            self.assertEqual(f.read(), dst)
+
+    def test_client_puts_them_in_the_drop_folder(self):
+        dst = tempfile.mkdtemp()
+        p = FakePlat()
+        p.drop_folder = lambda: dst
+        shown = []
+        p.reveal = shown.append
+        c = Client(p, "127.0.0.1", 1, new_security(), log=lambda m: None, recv_dir=tempfile.mkdtemp())
+        src = tempfile.mkdtemp()
+        f = os.path.join(src, "foto.jpg")
+        open(f, "w").close()
+        c._dropped([f])
+        for _ in range(50):
+            if shown:
+                break
+            time.sleep(0.05)
+        self.assertEqual(shown, [[os.path.join(dst, "foto.jpg")]])
+
+
+class MirrorGeometry(unittest.TestCase):
+    def test_copy_to_real_window(self):
+        from mirror import MirrorSender
+        m = MirrorSender(FakePlat(), None, 1, "x")
+        self.assertIsNone(m.to_screen(5, 5))
+        m.rect = (100, 100, 500, 400)
+        m.set_view({"x": 10, "y": 20, "w": 200, "h": 150})
+        self.assertEqual(m.to_screen(10, 20), (100, 100))
+        self.assertEqual(m.to_screen(110, 95), (300, 250))
+        self.assertIsNone(m.to_screen(300, 95))
+        self.assertEqual(m.to_screen(300, 95, clamp=True)[1], 250)
+        m.set_view({"x": "evil", "y": 0, "w": 1, "h": 1})
+        m.set_view({"x": 0, "y": 0, "w": 0, "h": 1})
+        self.assertEqual(m.view, (10.0, 20.0, 200.0, 150.0))
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows only")
+class WindowsDrag(unittest.TestCase):
+    def test_drop_target_reads_dragged_files(self):
+        import ctypes
+        import win_drag
+        from plat_win import WinPlatform
+        d = tempfile.mkdtemp()
+        a = os.path.join(d, "één.txt")
+        open(a, "w").close()
+        WinPlatform().set_clipboard_files([a])
+        win_drag.ole32.OleInitialize(None)
+        pdo = ctypes.c_void_p()
+        self.assertEqual(win_drag.ole32.OleGetClipboard(ctypes.byref(pdo)), 0)
+        try:
+            self.assertEqual(win_drag.files_from_dataobject(pdo.value), [a])
+            t = win_drag.DropTarget()
+            vtbl = t._obj.vtbl.contents
+            effect = ctypes.c_ulong(0)
+            vtbl.DragEnter(t.ptr, pdo.value, 1, 0, ctypes.byref(effect))  # through the COM table
+            self.assertEqual(effect.value, win_drag.DROPEFFECT_COPY)
+            self.assertEqual(t.files, [a])
+            vtbl.DragLeave(t.ptr)
+            self.assertIsNone(t.files)
+        finally:
+            win_drag.release(pdo.value)
+
+    def test_capture_and_click_a_real_window(self):
+        import io
+        import tkinter as tk
+        from PIL import Image
+        import win_drag
+        from plat_win import WinPlatform
+        p = WinPlatform()
+        root = tk.Tk()
+        try:
+            clicked = []
+            root.attributes("-topmost", True)
+            root.geometry("300x200+50+50")
+            b = tk.Button(root, text="Klik", command=lambda: clicked.append(1))
+            b.pack(expand=True, fill="both")
+            root.lift()
+            for _ in range(20):
+                root.update()
+                time.sleep(0.02)
+            hwnd = int(root.wm_frame(), 16)
+            jpg, rect = win_drag.capture(hwnd)
+            img = Image.open(io.BytesIO(jpg))
+            self.assertGreater(img.width, 200)
+            self.assertGreater(rect[2] - rect[0], 200)
+            x, y = b.winfo_rootx() + b.winfo_width() // 2, b.winfo_rooty() + b.winfo_height() // 2
+            p.focus_window(hwnd)
+            p.window_mouse(hwnd, x, y, "left", True, {"left"})
+            p.window_mouse(hwnd, x, y, "left", False, ())
+            for _ in range(20):
+                root.update()
+                time.sleep(0.02)
+            self.assertEqual(clicked, [1], "click did not reach the button")
+        finally:
+            root.destroy()
+
+    def test_drop_strips_are_made(self):
+        from plat_win import WinPlatform
+        p = WinPlatform()
+
+        class H:
+            def __getattr__(self, name):
+                return lambda *a: False
+        p.start_capture(H())
+        try:
+            self.assertIsNotNone(p._drop, "drop target not created")
+            self.assertIsNotNone(p._cover, "cursor cover not created on a second start")
+            p.set_drag_edges([(0, 0, 2, 300)])
+            for _ in range(50):
+                if p._strips:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(len(p._strips), 1)
+        finally:
+            p.stop_capture()
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows only")

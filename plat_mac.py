@@ -211,6 +211,23 @@ class MacPlatform:
             url = "x-apple.systempreferences:com.apple.preference.security?" + anchor
         subprocess.Popen(["open", url])
 
+    # ---- files dragged over from the computer with the mouse ----
+    def drop_folder(self):
+        """The folder of the front Finder window if you are working in Finder, else None (Desktop)."""
+        script = ('tell application "Finder"\n'
+                  'if frontmost and (count of Finder windows) > 0 then '
+                  'return POSIX path of (target of front Finder window as alias)\n'
+                  'end tell')
+        try:
+            out = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        path = out.stdout.strip()
+        return path if out.returncode == 0 and path and os.path.isdir(path) else None
+
+    def reveal(self, paths):
+        subprocess.Popen(["open", "-R", paths[0]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     def start_capture(self, handler):
         self.handler = handler
         self._error = None
