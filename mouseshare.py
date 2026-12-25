@@ -389,7 +389,11 @@ class Server:
         return geo.clamp(self.screens, (x0 + x1) / 2.0, (y0 + y1) / 2.0)
 
     def _at_edge(self, x, y, e):
-        return geo.at_outer_edge(self.screens, x, y, e)
+        """On the outer edge, or already past it: pushing against the edge, the
+        hook can report a point outside the screen that the cursor never reaches."""
+        if geo.at_outer_edge(self.screens, x, y, e):
+            return True
+        return geo.find(self.screens, x, y) is None and geo.beyond(self.screens, x, y, e)
 
     def _entry_point(self, peer, x, y):
         e = peer.edge

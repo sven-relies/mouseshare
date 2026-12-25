@@ -178,6 +178,13 @@ class Switching(unittest.TestCase):
         self.assertEqual(sent(s)[-1], {"t": "leave"})
         self.assertEqual(s.p.cursor[0], 1437)
 
+    def test_point_past_the_edge_counts(self):
+        s = make_server("left")
+        self.assertTrue(s.on_move(-7, 450, 0, 0))  # the hook may report a point off the screen
+        self.assertTrue(s.remote)
+        s2 = make_server("right")
+        self.assertFalse(s2.on_move(-7, 450, 0, 0))  # past the other edge: nothing there
+
     def test_no_cross_while_dragging(self):
         s = make_server()
         s.on_button("left", True)
@@ -1470,6 +1477,74 @@ class WindowsDrag(unittest.TestCase):
             self.assertEqual(clicked, [1], "click did not reach the button")
         finally:
             root.destroy()
+
+    def test_moving_a_window_against_the_edge_mirrors_it(self):
+        """The real thing: a window of another program, moved by its title bar
+        with real mouse input, pushed against the left edge where the "Mac" is."""
+        import ctypes
+        import subprocess
+        import win_drag
+        from plat_win import WinPlatform, INPUT, MOUSEINPUT
+        u = ctypes.windll.user32
+        child = subprocess.Popen([sys.executable, "-c", (
+            "import tkinter as tk\n"
+            "r = tk.Tk(); r.title('sleeptest'); r.geometry('400x300+600+300')\n"
+            "r.attributes('-topmost', True); r.update(); r.focus_force()\n"
+            "print(int(r.wm_frame(), 16), flush=True)\n"
+            "r.after(20000, r.destroy); r.mainloop()\n")], stdout=subprocess.PIPE, text=True)
+        p = WinPlatform()
+        srv = Server(p, "left", b"k" * 32, 0, recv_dir=tempfile.mkdtemp())
+        peer = add_peer(srv, "mac", "left")
+        peer.perms = dict(ALL_PERMS)
+        seen = []
+        real_move = srv.on_move
+
+        def on_move(x, y, dx, dy):
+            if not srv.active:
+                seen.append((x, y, p.moving_window()))
+            return real_move(x, y, dx, dy)
+        srv.on_move = on_move
+
+        def mouse(flags, dx=0, dy=0):
+            inp = INPUT(type=0)
+            inp.mi = MOUSEINPUT(dx, dy, 0, flags, 0, 0)
+            u.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+        try:
+            hwnd = int(child.stdout.readline())
+            time.sleep(0.5)
+            l, t, r, b = win_drag.frame_rect(hwnd)
+            p.start_capture(srv)
+            srv._update_drag_edges()
+            u.SetCursorPos(l + 80, t + 12)  # on the title bar
+            time.sleep(0.3)
+            mouse(0x2)  # left down
+            time.sleep(0.3)
+            deadline = time.time() + 4
+            while time.time() < deadline and not srv.active:
+                mouse(0x1, -40, 0)
+                time.sleep(0.02)
+            mouse(0x4)  # left up
+            time.sleep(0.3)
+            xs = [x for x, _, _ in seen]
+            movers = {w for _, _, w in seen if w}
+            print("venster slepen: %d bewegingen, kleinste x %s, verplaatst venster %s (verwacht %s), scherm %s"
+                  % (len(seen), min(xs) if xs else None, movers, hwnd, srv.screens))
+            self.assertIn(hwnd, movers, "Windows did not report the window being moved")
+            self.assertIs(srv.active, peer, "the cursor did not go to the computer on the left")
+            (m,) = srv.mirrors.values()
+            self.assertEqual(m.hwnd, hwnd)
+            self.assertEqual([x["t"] for x in peer.link.msgs][-1], "win_open")
+            self.assertEqual(peer.link.msgs[-1]["title"], "sleeptest")
+            jpg, rect = p.capture_window(hwnd)
+            self.assertGreater(len(jpg), 1000)
+        finally:
+            for m in list(srv.mirrors.values()):
+                m.stop(tell=False)
+            with srv.lock:
+                if srv.active:
+                    srv._leave_locked(300, 300)
+            p.stop_capture()
+            child.kill()
 
     def test_drop_strips_are_made(self):
         from plat_win import WinPlatform
