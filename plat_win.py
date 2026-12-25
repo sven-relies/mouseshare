@@ -249,6 +249,7 @@ class WinPlatform:
         self._drop = None   # OLE drop target on the strips along shared edges
         self._strips = []
         self._strip_rects = []
+        self._base = None   # where the cursor is while it clicks in a mirrored window
 
     # ---- general ----
     def screen_bounds(self):
@@ -561,14 +562,62 @@ class WinPlatform:
     def window_title(self, hwnd):
         return win_drag.window_title(hwnd)
 
+    # Clicks on a mirrored window are real clicks here: many programs (Chrome,
+    # Tk, ...) ignore posted mouse messages and look at the real button state.
+    # The hidden cursor jumps to that point of the real window, clicks, and goes
+    # back to its parking spot once no button is held.
+    def _abs_move(self, x, y, flags=0, data=0):
+        vx, vy, vx2, vy2 = _virtual_bounds()
+        nx = int(round((x - vx) * 65535.0 / max(1, vx2 - vx - 1)))
+        ny = int(round((y - vy) * 65535.0 / max(1, vy2 - vy - 1)))
+        inp = INPUT(type=0)
+        inp.mi = MOUSEINPUT(nx, ny, data & 0xFFFFFFFF,
+                            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | flags,
+                            0, win_drag.OUR_INPUT)
+        return inp
+
+    def _inject(self, *inputs):
+        arr = (INPUT * len(inputs))(*inputs)
+        user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
+
+    def _go_to(self, x, y):
+        if self.frozen and self._base is None:
+            self._hide_cover()  # the blank-cursor window must not catch the click
+        self._base = (int(x), int(y))
+
+    def _go_back(self):
+        if self._base is None:
+            return
+        self._base = None
+        if self.frozen:
+            self._inject(self._abs_move(*self.frozen))
+            self._show_cover(*self.frozen)
+
     def window_mouse(self, hwnd, x, y, button=None, down=None, held=()):
-        win_drag.post_mouse(hwnd, int(x), int(y), button, down, held)
+        x, y = int(x), int(y)
+        if button is None:  # a move: only while dragging inside the window
+            if held:
+                self._go_to(x, y)
+                self._inject(self._abs_move(x, y))
+            return
+        if button not in BUTTON_FLAGS:
+            return
+        down_flag, up_flag, data = BUTTON_FLAGS[button]
+        self._go_to(x, y)
+        self._inject(self._abs_move(x, y, down_flag if down else up_flag, data))
+        if not down and not held:
+            self._go_back()
 
     def window_wheel(self, hwnd, x, y, delta):
-        win_drag.post_wheel(hwnd, int(x), int(y), delta)
+        x, y = int(x), int(y)
+        away = self._base is None
+        self._go_to(x, y)
+        self._inject(self._abs_move(x, y, MOUSEEVENTF_WHEEL, int(delta)))
+        if away:
+            self._go_back()
 
     def focus_window(self, hwnd):
-        win_drag.focus(hwnd, lambda: self._tap(0x12))  # VK_MENU (Alt)
+        user32.SetForegroundWindow(hwnd)  # the click itself also brings it to the front
 
     def reveal(self, paths):
         import subprocess
@@ -601,11 +650,14 @@ class WinPlatform:
         return user32.CallNextHookEx(None, code, wparam, lparam)
 
     def _mouse(self, msg, d):
+        if d.dwExtraInfo == win_drag.OUR_INPUT:
+            return False  # a click we make in a mirrored window
         h = self.handler
         if msg == WM_MOUSEMOVE:
             x, y = d.pt.x, d.pt.y
             frozen = self.frozen
             if frozen:
+                frozen = self._base or frozen  # parked on a mirrored window for a moment
                 dx, dy = x - frozen[0], y - frozen[1]
                 if dx == 0 and dy == 0:
                     return True
@@ -652,6 +704,7 @@ class WinPlatform:
 
     def unfreeze_cursor(self, x, y):
         self.frozen = None
+        self._base = None
         self._hide_cover()
         user32.SetCursorPos(int(x), int(y))
 

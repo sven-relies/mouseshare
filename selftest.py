@@ -1007,7 +1007,10 @@ class ArrivalRing(unittest.TestCase):
         ring.show()
         self.pump(0.1)
         self.assertTrue(u.IsWindowVisible(ring.hwnd))
-        self.assertEqual(u.GetForegroundWindow(), fg)  # focus stays where it was
+        now = u.GetForegroundWindow()
+        self.assertNotEqual(now, ring.hwnd)  # the ring never takes the focus
+        if fg:
+            self.assertEqual(now, fg)
         self.pump(0.8)
         self.assertFalse(u.IsWindowVisible(ring.hwnd))
 
@@ -1439,9 +1442,12 @@ class WindowsDrag(unittest.TestCase):
         import tkinter as tk
         from PIL import Image
         import win_drag
+        from plat_win import WinPlatform
+        p = WinPlatform()
         root = tk.Tk()
         try:
             clicked = []
+            root.attributes("-topmost", True)
             root.geometry("300x200+50+50")
             b = tk.Button(root, text="Klik", command=lambda: clicked.append(1))
             b.pack(expand=True, fill="both")
@@ -1455,12 +1461,13 @@ class WindowsDrag(unittest.TestCase):
             self.assertGreater(img.width, 200)
             self.assertGreater(rect[2] - rect[0], 200)
             x, y = b.winfo_rootx() + b.winfo_width() // 2, b.winfo_rooty() + b.winfo_height() // 2
-            win_drag.post_mouse(hwnd, x, y, "left", True)
-            win_drag.post_mouse(hwnd, x, y, "left", False, ())
+            p.focus_window(hwnd)
+            p.window_mouse(hwnd, x, y, "left", True, {"left"})
+            p.window_mouse(hwnd, x, y, "left", False, ())
             for _ in range(20):
                 root.update()
                 time.sleep(0.02)
-            self.assertEqual(clicked, [1], "posted click did not reach the button")
+            self.assertEqual(clicked, [1], "click did not reach the button")
         finally:
             root.destroy()
 

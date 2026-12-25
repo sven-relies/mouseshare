@@ -7,8 +7,8 @@
   carries the files along to the other computer.
 * Windows: GetGUIThreadInfo tells whether a window is being moved (you hold its
   title bar). Held against the edge, it is mirrored to the other computer:
-  captured with PrintWindow, sent as JPEG frames; clicks on the copy are posted
-  back to the real window.
+  captured with PrintWindow, sent as JPEG frames; clicks on the copy become real
+  clicks on the real window (plat_win).
 
 Pure ctypes; Pillow (already used for the tray icon) encodes the frames.
 """
@@ -201,9 +201,6 @@ for f, a, r in (
         (gdi32.DeleteDC, [W.HDC], W.BOOL),
         (gdi32.GetDIBits, [W.HDC, W.HBITMAP, W.UINT, W.UINT, ctypes.c_void_p,
                            ctypes.POINTER(BITMAPINFOHEADER), W.UINT], ctypes.c_int),
-        (user32.PostMessageW, [W.HWND, W.UINT, W.WPARAM, W.LPARAM], W.BOOL),
-        (user32.ScreenToClient, [W.HWND, ctypes.POINTER(W.POINT)], W.BOOL),
-        (user32.RealChildWindowFromPoint, [W.HWND, W.POINT], W.HWND),
         (user32.IsWindow, [W.HWND], W.BOOL),
         (user32.IsIconic, [W.HWND], W.BOOL),
         (user32.SetForegroundWindow, [W.HWND], W.BOOL),
@@ -259,55 +256,3 @@ def capture(hwnd, max_width=1920, quality=70):
     return out.getvalue(), (fl, ft, fr, fb)
 
 
-# ------------------------------------------------------------------ input for the real window
-
-WM_MOUSEMOVE, WM_MOUSEWHEEL = 0x200, 0x20A
-BUTTON_MSG = {("left", True): 0x201, ("left", False): 0x202, ("right", True): 0x204,
-              ("right", False): 0x205, ("middle", True): 0x207, ("middle", False): 0x208}
-MK = {"left": 0x1, "right": 0x2, "middle": 0x10}
-
-
-def _target(hwnd, sx, sy):
-    """The deepest child window at screen point (sx, sy) and the point in its coordinates."""
-    h = hwnd
-    for _ in range(32):
-        pt = W.POINT(sx, sy)
-        user32.ScreenToClient(h, ctypes.byref(pt))
-        child = user32.RealChildWindowFromPoint(h, pt)
-        if not child or child == h:
-            break
-        h = child
-    pt = W.POINT(sx, sy)
-    user32.ScreenToClient(h, ctypes.byref(pt))
-    return h, pt.x, pt.y
-
-
-def _lparam(x, y):
-    return ((y & 0xFFFF) << 16) | (x & 0xFFFF)
-
-
-def post_mouse(hwnd, sx, sy, button=None, down=None, held=()):
-    """A move, or a button press/release, delivered to the window at (sx, sy)."""
-    h, x, y = _target(hwnd, sx, sy)
-    keys = 0
-    for b in held:
-        keys |= MK.get(b, 0)
-    if button is None:
-        user32.PostMessageW(h, WM_MOUSEMOVE, keys, _lparam(x, y))
-        return
-    msg = BUTTON_MSG.get((button, bool(down)))
-    if msg:
-        user32.PostMessageW(h, WM_MOUSEMOVE, keys, _lparam(x, y))
-        user32.PostMessageW(h, msg, keys, _lparam(x, y))
-
-
-def post_wheel(hwnd, sx, sy, delta):
-    h, _, _ = _target(hwnd, sx, sy)
-    user32.PostMessageW(h, WM_MOUSEWHEEL, (int(delta) & 0xFFFF) << 16, _lparam(sx, sy))
-
-
-def focus(hwnd, tap_alt):
-    """Bring the real window to the front so typed keys go there. Windows only
-    allows that right after input from us: tap Alt first (marked as ours)."""
-    tap_alt()
-    user32.SetForegroundWindow(hwnd)
