@@ -150,6 +150,7 @@ class ClipSync:
         self.last_seq = None
         self._lock = threading.Lock()
         self._incoming = None  # transfer being received
+        self.on_drop = None    # callable(paths): files dragged over (else they go on the clipboard)
         _cleanup(recv_root)
 
     # ---- outgoing (runs on the Link sender thread) ----
@@ -185,6 +186,20 @@ class ClipSync:
             return {"t": "clip", "text": text}
         return None
 
+    def send_files(self, link, paths, drop=False):
+        """Sends files and folders (dragged ones: drop=True). False if not allowed or too big."""
+        if not self.allow_files:
+            return False
+        entries = list(_walk(paths))
+        total = sum(e[2] or 0 for e in entries)
+        if not entries or total > FILE_LIMIT:
+            if entries:
+                self.log(T("Bestanden zijn te groot (%d MB, max %d MB): niet meegestuurd.")
+                         % (total >> 20, FILE_LIMIT >> 20))
+            return False
+        link.add_bulk(self._file_stream(entries, sum(1 for e in entries if e[2] is not None), total, drop))
+        return True
+
     def _image_stream(self, text, png):
         tid = uuid.uuid4().hex[:12]
         yield {"t": "image", "id": tid, "size": len(png), "text": text or ""}
@@ -192,10 +207,13 @@ class ClipSync:
             yield {"t": "chunk", "id": tid, "data": base64.b64encode(png[i:i + CHUNK]).decode("ascii")}
         yield {"t": "image_end", "id": tid}
 
-    def _file_stream(self, entries, nfiles, total):
+    def _file_stream(self, entries, nfiles, total, drop=False):
         tid = uuid.uuid4().hex[:12]
         tops = sorted({_top(rel) for _, rel, _ in entries})
-        yield {"t": "files", "id": tid, "count": nfiles, "size": total, "tops": tops}
+        head = {"t": "files", "id": tid, "count": nfiles, "size": total, "tops": tops}
+        if drop:
+            head["drop"] = True
+        yield head
         for path, rel, size in entries:
             if size is None:
                 yield {"t": "dir", "id": tid, "path": rel}
@@ -244,7 +262,7 @@ class ClipSync:
             folder = os.path.join(self.recv_root, time.strftime("%Y%m%d-%H%M%S-") + tid[:32])
             os.makedirs(folder, exist_ok=True)
             self._incoming = {"id": msg["id"], "kind": "files", "dir": folder, "file": None,
-                              "left": size, "tops": [_safe_rel(x) for x in msg.get("tops", [])][:10000]}
+                              "left": size, "drop": msg.get("drop") is True, "tops": [_safe_rel(x) for x in msg.get("tops", [])][:10000]}
             if msg.get("size", 0) > 20 * 1024 * 1024:
                 self.log(T("Bestanden ontvangen (%d MB)...") % (msg["size"] >> 20))
             return True
@@ -290,6 +308,10 @@ class ClipSync:
         elif t == "files_end":
             self._close_incoming()
             paths = [os.path.join(inc["dir"], top) for top in inc["tops"]]
+            paths = [p for p in paths if os.path.lexists(p)]
+            if inc.get("drop") and self.on_drop:
+                self.on_drop(paths)
+                return True
             self.p.set_clipboard_files(paths)
             self._mark_set()
             n = len(paths)
@@ -313,6 +335,31 @@ class ClipSync:
     def abort(self):
         self._close_incoming()
         self._incoming = None
+
+
+def place_files(paths, folder):
+    """Moves received files into folder without overwriting anything
+    ("name (2).ext"). Returns the new paths."""
+    out = []
+    for p in paths:
+        base = os.path.basename(p)
+        stem, ext = os.path.splitext(base)
+        dest, n = os.path.join(folder, base), 2
+        while os.path.lexists(dest):
+            dest = os.path.join(folder, "%s (%d)%s" % (stem, n, ext))
+            n += 1
+        shutil.move(p, dest)
+        out.append(dest)
+    return out
+
+
+def desktop_folder():
+    home = os.path.expanduser("~")
+    for p in (os.path.join(home, "Desktop"), os.path.join(home, "OneDrive", "Desktop"),
+              os.path.join(home, "OneDrive", "Bureaublad"), os.path.join(home, "Bureaublad")):
+        if os.path.isdir(p):
+            return p
+    return home
 
 
 def _top(rel):

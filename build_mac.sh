@@ -31,6 +31,8 @@ rm -rf dist/mouseshare.app dist/mouseshare build/pyinstaller
     app.py
 
 PLIST=dist/mouseshare.app/Contents/Info.plist
+plutil -replace NSAppleEventsUsageDescription -string \
+  "mouseshare zet bestanden die je vanaf je andere computer sleept in het Finder-venster waarin je werkt." "$PLIST"
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$PLIST"
 plutil -replace CFBundleVersion -string "$VERSION" "$PLIST"
 plutil -replace LSMinimumSystemVersion -string "11.0" "$PLIST"

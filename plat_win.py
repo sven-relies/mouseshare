@@ -4,6 +4,7 @@ Pure ctypes: no extra packages needed on Windows.
 """
 
 import ctypes
+import os
 import threading
 import time
 import traceback
@@ -12,6 +13,7 @@ from ctypes import wintypes as W
 from imagefmt import dib_to_png as _dib_to_png, png_to_dib as _png_to_dib
 from keymap import NAME_TO_WIN, WIN_TO_NAME, WIN_VK_EXTENDED, WIN_VK_KEYS, WIN_VK_TO_NAME
 from i18n import T
+import win_drag
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -166,6 +168,7 @@ kernel32.GlobalSize.restype = ctypes.c_size_t
 WH_KEYBOARD_LL, WH_MOUSE_LL = 13, 14
 WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x100, 0x101, 0x104, 0x105
 WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOUSEHWHEEL = 0x200, 0x20A, 0x20E
+WM_APP_STRIPS = 0x8001  # thread message: rebuild the drop strips
 WM_XBUTTONDOWN, WM_XBUTTONUP = 0x20B, 0x20C
 BUTTON_MSGS = {
     0x201: ("left", True), 0x202: ("left", False),
@@ -243,6 +246,9 @@ class WinPlatform:
         self._error = None
         self.hide_cursor = True
         self._cover = None  # tiny invisible window with a blank cursor
+        self._drop = None   # OLE drop target on the strips along shared edges
+        self._strips = []
+        self._strip_rects = []
 
     # ---- general ----
     def screen_bounds(self):
@@ -418,13 +424,22 @@ class WinPlatform:
         except Exception:
             traceback.print_exc()  # hiding the cursor is optional
             self._cover = None
+        try:
+            self._init_drag(hmod)
+        except Exception:
+            traceback.print_exc()  # dragging to other computers is optional
+            self._drop = None
         ready.set()
         msg = W.MSG()
         try:
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.hWnd is None and msg.message == WM_APP_STRIPS:
+                    self._make_strips()
+                    continue
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
         finally:
+            self._destroy_strips()
             user32.UnhookWindowsHookEx(mh)
             user32.UnhookWindowsHookEx(kh)
             if self._cover:
@@ -474,6 +489,91 @@ class WinPlatform:
             # Async: this may run on the network thread while the hook thread waits for a lock.
             user32.ShowWindowAsync(self._cover, 0)  # SW_HIDE
 
+    # ---- dragging files and windows to another computer (see win_drag.py) ----
+    def _init_drag(self, hmod):
+        win_drag.ole32.OleInitialize(None)  # this thread becomes a COM apartment: drop targets live here
+        self._drop = win_drag.DropTarget()
+        self._strip_proc = WNDPROC(lambda hwnd, m, wp, lp: user32.DefWindowProcW(hwnd, m, wp, lp))
+        wc = WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        wc.lpfnWndProc = self._strip_proc
+        wc.hInstance = hmod
+        wc.lpszClassName = "mouseshareDropStrip"
+        user32.RegisterClassExW(ctypes.byref(wc))
+        self._hmod = hmod
+        self._make_strips()
+
+    def set_drag_edges(self, rects):
+        """Screen strips (x0, y0, x1, y1) where another computer sits; any thread."""
+        self._strip_rects = [tuple(int(v) for v in r) for r in rects]
+        tid = getattr(self, "_tid", None)
+        if tid:
+            user32.PostThreadMessageW(tid, WM_APP_STRIPS, 0, 0)
+
+    def _make_strips(self):
+        self._destroy_strips()
+        if not getattr(self, "_drop", None):
+            return
+        ex = 0x00000008 | 0x00000080 | 0x00080000 | 0x08000000  # TOPMOST|TOOLWINDOW|LAYERED|NOACTIVATE
+        for x0, y0, x1, y1 in getattr(self, "_strip_rects", []):
+            hwnd = user32.CreateWindowExW(ex, "mouseshareDropStrip", "", 0x80000000,
+                                          x0, y0, max(1, x1 - x0), max(1, y1 - y0), None, None, self._hmod, None)
+            if hwnd:
+                user32.SetLayeredWindowAttributes(hwnd, 0, 1, 0x2)  # invisible, but still a drop target
+                win_drag.ole32.RegisterDragDrop(hwnd, self._drop.ptr)
+                self._strips.append(hwnd)
+
+    def _destroy_strips(self):
+        for hwnd in getattr(self, "_strips", []):
+            win_drag.ole32.RevokeDragDrop(hwnd)
+            user32.DestroyWindow(hwnd)
+        self._strips = []
+
+    def _show_strips(self, show):
+        for hwnd in getattr(self, "_strips", []):
+            user32.SetWindowPos(hwnd, W.HWND(-1), 0, 0, 0, 0,
+                                0x0001 | 0x0002 | 0x0010 | (0x0040 if show else 0x0080))
+        if not show and getattr(self, "_drop", None):
+            self._drop.files = None
+
+    def dragged_files(self):
+        drop = getattr(self, "_drop", None)
+        return list(drop.files) if drop and drop.files else None
+
+    def moving_window(self):
+        return win_drag.moving_window()
+
+    def _tap(self, vk):
+        for up in (0, 2):  # KEYEVENTF_KEYUP
+            inp = INPUT(type=1)
+            inp.ki = KEYBDINPUT(vk, 0, up, 0, win_drag.OUR_INPUT)
+            user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+    def cancel_drag(self):
+        """Escape: Explorer stops dragging, a moved window goes back where it was."""
+        self._tap(0x1B)
+        if getattr(self, "_drop", None):
+            self._drop.files = None
+
+    def capture_window(self, hwnd):
+        return win_drag.capture(hwnd)
+
+    def window_title(self, hwnd):
+        return win_drag.window_title(hwnd)
+
+    def window_mouse(self, hwnd, x, y, button=None, down=None, held=()):
+        win_drag.post_mouse(hwnd, int(x), int(y), button, down, held)
+
+    def window_wheel(self, hwnd, x, y, delta):
+        win_drag.post_wheel(hwnd, int(x), int(y), delta)
+
+    def focus_window(self, hwnd):
+        win_drag.focus(hwnd, lambda: self._tap(0x12))  # VK_MENU (Alt)
+
+    def reveal(self, paths):
+        import subprocess
+        subprocess.Popen(["explorer", "/select,", os.path.normpath(paths[0])])
+
     def stop_capture(self):
         self.frozen = None
         tid, self._tid = getattr(self, "_tid", None), None
@@ -513,6 +613,8 @@ class WinPlatform:
             return h.on_move(x, y, 0, 0)
         if msg in BUTTON_MSGS:
             button, down = BUTTON_MSGS[msg]
+            if button == "left":
+                self._show_strips(down)
             return h.on_button(button, down)
         if msg in (WM_XBUTTONDOWN, WM_XBUTTONUP):
             which = (d.mouseData >> 16) & 0xFFFF
@@ -525,6 +627,8 @@ class WinPlatform:
         return h.is_remote()
 
     def _key(self, msg, d):
+        if d.dwExtraInfo == win_drag.OUR_INPUT:
+            return False  # injected by us (Escape to end a drag, Alt to focus a window)
         down = msg in (WM_KEYDOWN, WM_SYSKEYDOWN)
         ext = bool(d.flags & 0x1)
         name = (
