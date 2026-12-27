@@ -1765,6 +1765,58 @@ class ImageFormats(unittest.TestCase):
         self.assertEqual(back.getpixel((2, 3)), (250, 1, 2))
 
 
+class SingleInstance(unittest.TestCase):
+    """A hung copy that still holds the port must not stop mouseshare from starting."""
+
+    def setUp(self):
+        os.environ.setdefault("MOUSESHARE_DATA_DIR", tempfile.mkdtemp())  # never the real settings
+        import app
+        self.app = app
+        self.saved = app.INSTANCE_PORTS
+        ports = []
+        for _ in range(3):
+            s = socket.socket()
+            s.bind(("127.0.0.1", 0))
+            ports.append(s.getsockname()[1])
+            s.close()
+        app.INSTANCE_PORTS = tuple(ports)
+        self.socks = []
+
+    def tearDown(self):
+        self.app.INSTANCE_PORTS = self.saved
+        for s in self.socks:
+            s.close()
+
+    def keep(self, s):
+        self.socks.append(s)
+        return s
+
+    def test_hung_copy_is_skipped(self):
+        app = self.app
+        hung = self.keep(app._bind_instance(app.INSTANCE_PORTS[0]))  # listens, never answers
+        self.assertIsNotNone(hung)
+        t = time.time()
+        lock, woke = app.acquire_single_instance()
+        self.keep(lock)
+        self.assertIsNotNone(lock, "a hung copy blocked starting")
+        self.assertFalse(woke)
+        self.assertEqual(lock.getsockname()[1], app.INSTANCE_PORTS[1])
+        self.assertLess(time.time() - t, 5)
+
+    def test_working_copy_is_woken(self):
+        import queue
+        app = self.app
+        lock, woke = app.acquire_single_instance()
+        self.keep(lock)
+        self.assertEqual(lock.getsockname()[1], app.INSTANCE_PORTS[0])
+        running = type("Running", (), {"events": queue.Queue()})()
+        threading.Thread(target=app.App._instance_listener, args=(running, lock), daemon=True).start()
+        lock2, woke2 = app.acquire_single_instance()
+        self.assertIsNone(lock2)
+        self.assertTrue(woke2)
+        self.assertEqual(running.events.get(timeout=2), ("show", None))
+
+
 class StartAtLogin(unittest.TestCase):
     def test_logon_task_starts_elevated_at_login(self):
         import xml.dom.minidom

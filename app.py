@@ -14,10 +14,13 @@ import threading
 import time
 
 APP_NAME = "mouseshare"
-VERSION = "1.9.1"
+VERSION = "1.9.2"
 HOMEPAGE = "https://github.com/sven-relies/mouseshare"
 FROZEN = getattr(sys, "frozen", False)
-INSTANCE_PORT = 24851  # localhost-only: keeps the app single and lets a 2nd launch show the window
+# localhost-only: keeps the app single and lets a 2nd launch show the window.
+# A copy that holds the first port but no longer answers (hung) is skipped.
+INSTANCE_PORTS = (24851, 24852, 24853)
+INSTANCE_HELLO = b"mouseshare\n"
 
 
 def data_dir():
@@ -1448,6 +1451,10 @@ class App:
         while True:
             try:
                 conn, _ = sock.accept()
+                try:
+                    conn.sendall(INSTANCE_HELLO)  # "I am alive": the new launch can quit
+                except OSError:
+                    pass
                 conn.close()
                 self.events.put(("show", None))
             except OSError:
@@ -1457,12 +1464,12 @@ class App:
 LAYOUT_W, LAYOUT_H = 520, 236
 
 
-def acquire_single_instance():
+def _bind_instance(port):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     if sys.platform == "win32":
         s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
     try:
-        s.bind(("127.0.0.1", INSTANCE_PORT))
+        s.bind(("127.0.0.1", port))
         s.listen(2)
         return s
     except OSError:
@@ -1470,12 +1477,28 @@ def acquire_single_instance():
         return None
 
 
-def wake_running_instance():
+def _wake(port, timeout=2.0):
+    """Asks the copy on that port to show its window. True if it answered."""
     try:
-        socket.create_connection(("127.0.0.1", INSTANCE_PORT), timeout=2).close()
-        return True
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as c:
+            c.settimeout(timeout)
+            return c.recv(len(INSTANCE_HELLO)) == INSTANCE_HELLO
     except OSError:
         return False
+
+
+def acquire_single_instance():
+    """(lock socket, None) when this copy may run; (None, True) when a running
+    copy was asked to show itself; (None, False) if none of the ports is usable.
+    A copy that holds a port but does not answer (hung, or stuck in a session
+    that was left open) no longer blocks starting."""
+    for port in INSTANCE_PORTS:
+        s = _bind_instance(port)
+        if s is not None:
+            return s, None
+        if _wake(port):
+            return None, True
+    return None, False
 
 
 def windows_elevated_handoff(lock):
@@ -1572,13 +1595,15 @@ def main():
         print("updates:", "met sleutel" if updater.TOKEN else "zonder sleutel (openbare repository)")
         print("smoke test ok")
         return
-    lock = acquire_single_instance()
-    if lock is None and wake_running_instance():
+    lock, woke = acquire_single_instance()
+    if woke:
         return  # the running copy shows its window
     if lock is not None and windows_elevated_handoff(lock):
         return
     if lock is not None and lock.fileno() == -1:  # handed over, but starting the task failed
-        lock = acquire_single_instance()
+        lock, woke = acquire_single_instance()
+        if woke:
+            return
     root = tk.Tk()
     if lock is None:
         root.withdraw()
