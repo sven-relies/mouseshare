@@ -49,7 +49,7 @@ fi
 codesign -dr - dist/mouseshare.app 2>&1 | tail -1
 
 echo "==> Controle: start de gebouwde app"
-dist/mouseshare.app/Contents/MacOS/mouseshare --smoke-test
+MOUSESHARE_DATA_DIR="$(mktemp -d)" dist/mouseshare.app/Contents/MacOS/mouseshare --smoke-test
 
 echo "==> DMG maken"
 STAGE=build/dmg

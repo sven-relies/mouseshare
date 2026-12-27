@@ -1765,6 +1765,32 @@ class ImageFormats(unittest.TestCase):
         self.assertEqual(back.getpixel((2, 3)), (250, 1, 2))
 
 
+class PortTaken(unittest.TestCase):
+    def test_server_moves_to_a_free_port(self):
+        blocker = socket.socket()
+        blocker.bind(("0.0.0.0", 0))
+        blocker.listen(1)  # like a hung mouseshare that still holds the port
+        port = blocker.getsockname()[1]
+        logs = []
+        srv = Server(FakePlat(), "right", new_security(), port, recv_dir=tempfile.mkdtemp(), log=logs.append)
+        try:
+            sock = srv._listen()
+        finally:
+            blocker.close()
+        sock.close()
+        self.assertEqual(srv.port, port + mouseshare.PORT_FALLBACKS[1])
+        self.assertIn(str(port + 10), logs[-1])
+
+    def test_client_with_fixed_address_tries_the_other_ports(self):
+        c = Client(FakePlat(), "192.168.1.245", 24850, new_security(), log=lambda m: None,
+                   recv_dir=tempfile.mkdtemp())
+        ports = []
+        for _ in range(4):
+            ports.append(c._target()[2])
+            c._misses += 1
+        self.assertEqual(ports, [24850, 24860, 24870, 24850])
+
+
 class SingleInstance(unittest.TestCase):
     """A hung copy that still holds the port must not stop mouseshare from starting."""
 

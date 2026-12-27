@@ -49,6 +49,7 @@ RETURN_INSET = 4   # arriving back on this one
 SWITCH_GRACE = 0.25
 DRAG_DWELL = 0.5   # hold a moved window against an edge this long to send it over
 MAX_MIRRORS = 4
+PORT_FALLBACKS = (0, 10, 20)  # if our port is taken: these next ones (see Server._listen)
 EDGE_NAMES = {"left": "links", "right": "rechts", "top": "boven", "bottom": "onder"}
 
 
@@ -184,13 +185,7 @@ class Server:
     # ---- network ----
     def run(self):
         """Blocks until stop() is called. Raises RuntimeError on startup failure."""
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            srv.bind(("0.0.0.0", self.port))
-        except OSError:
-            srv.close()
-            raise RuntimeError(T("Poort %d is al in gebruik (draait mouseshare al?).") % self.port)
+        srv = self._listen()
         srv.listen(8)
         srv.settimeout(0.5)  # lets stop() and Ctrl+C through
         try:
@@ -224,6 +219,31 @@ class Server:
                     self._drop_locked(peer)
             self._update_drag_edges()
             self.p.stop_capture()
+
+    def _listen(self):
+        """The listening socket. If our port is taken (e.g. by an old mouseshare
+        that hung), use one of the next ones: the others find us by the
+        announcement on the network, which says which port."""
+        wanted = self.port
+        for port in [wanted + extra for extra in PORT_FALLBACKS]:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            if sys.platform == "win32":
+                # Not SO_REUSEADDR: on Windows that lets us share a port another
+                # (hung) program still listens on, and connections may go there.
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                srv.bind(("0.0.0.0", port))
+            except OSError:
+                srv.close()
+                continue
+            if port != wanted:
+                self.log(T("Poort %d is bezet (misschien een vastgelopen mouseshare): nu poort %d.")
+                         % (wanted, port))
+            self.port = port
+            return srv
+        raise RuntimeError(T("Poort %d is al in gebruik (draait mouseshare al?).") % wanted)
 
     def stop(self):
         self._stop.set()
@@ -793,6 +813,7 @@ class Client:
         self.clip.on_drop = self._dropped
         self.on_window = on_window  # mirrored windows from the server: callable(msg), any thread
         self._link = None
+        self._misses = 0        # failed connection attempts in a row (to try the other ports)
         self._pos = (0, 0)      # where the server put our cursor
         self._press = None      # (window, bounds) under the cursor when the left button went down
         self.mirrors = {}       # id -> MirrorSender: our windows shown on the server
@@ -887,8 +908,9 @@ class Client:
 
     def _target(self):
         """(name, ip, port) to connect to, or None while nothing suitable is found."""
-        if self.host:
-            return self.host, self.host, self.port
+        if self.host:  # a fixed address: also try the ports the server moves to when ours is taken
+            port = self.port + PORT_FALLBACKS[self._misses % len(PORT_FALLBACKS)]
+            return self.host, self.host, port
         servers = self.finder.found()
         for s in servers:
             if s["name"] == self.server_name:
@@ -1009,6 +1031,8 @@ class Client:
                     self.log(T("Inloggen bij %s mislukt: %s.") % (name, T(str(e))))
                 wait = 30 if isinstance(e, OldVersionError) else 10  # don't hammer the server
             except (OSError, ValueError, KeyError, TypeError) as e:
+                if not self.connected:
+                    self._misses += 1
                 if not self._stop.is_set():
                     if self.connected:
                         print("verbinding verbroken: %r" % e)

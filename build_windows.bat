@@ -44,12 +44,15 @@ for /f "delims=" %%i in ('%VENV%\Scripts\python -c "import sys,os;print(os.path.
   app.py || goto :fail
 
 echo ==^> Controle: start de gebouwde app
-del "%APPDATA%\mouseshare\mouseshare.log" >nul 2>nul
+rem A temporary folder: the check must never touch your real settings and devices
+set "MOUSESHARE_DATA_DIR=%TEMP%\mouseshare-smoke-%RANDOM%"
 dist\mouseshare\mouseshare.exe --smoke-test --screenshot "%CD%\dist\screenshot-windows.png"
-findstr /c:"smoke test ok" "%APPDATA%\mouseshare\mouseshare.log" >nul || (
-  echo De gebouwde app start niet goed. Zie %APPDATA%\mouseshare\mouseshare.log
+type "%MOUSESHARE_DATA_DIR%\mouseshare.log"
+findstr /c:"smoke test ok" "%MOUSESHARE_DATA_DIR%\mouseshare.log" >nul || (
+  echo De gebouwde app start niet goed. Zie %MOUSESHARE_DATA_DIR%\mouseshare.log
   goto :fail
 )
+set "MOUSESHARE_DATA_DIR="
 
 echo ==^> Installer maken
 set ISCC=

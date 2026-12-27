@@ -14,7 +14,7 @@ import threading
 import time
 
 APP_NAME = "mouseshare"
-VERSION = "1.9.2"
+VERSION = "1.9.3"
 HOMEPAGE = "https://github.com/sven-relies/mouseshare"
 FROZEN = getattr(sys, "frozen", False)
 # localhost-only: keeps the app single and lets a 2nd launch show the window.

@@ -316,6 +316,7 @@ EN = {
     'ongeldige handtekening': 'invalid signature',
     'ongeldig bericht': 'invalid message',
     'te veel verbindingen tegelijk': 'too many connections at once',
+    'Poort %d is bezet (misschien een vastgelopen mouseshare): nu poort %d.': 'Port %d is taken (maybe a stuck mouseshare): now using port %d.',
     'Venster van %s hier getoond. Klikken en typen erin gaat naar %s.': 'Window of %s shown here. Clicking and typing in it goes to %s.',
     'Geef mouseshare toestemming voor Schermopname om vensters naar %s te slepen (Systeeminstellingen > Privacy en beveiliging).': 'Allow mouseshare Screen Recording to drag windows to %s (System Settings > Privacy & Security).',
     'Venster op %s getoond.': 'Window shown on %s.',
