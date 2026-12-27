@@ -33,6 +33,24 @@ jobs:
           CI: "1"
           MS_PYTHON: python
         run: build_windows.bat
+      - name: Install, and install again while mouseshare runs
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem dist\*-windows-setup.exe | Select-Object -First 1).FullName
+          $args = '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS=adminmode'
+          # (no -Wait: that also waits for the mouseshare setup starts afterwards)
+          $p = Start-Process $setup -ArgumentList $args -PassThru
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); throw "eerste installatie bleef hangen" }
+          if ($p.ExitCode -ne 0) { throw "eerste installatie mislukt: $($p.ExitCode)" }
+          Start-Sleep 8  # a silent install starts mouseshare again (--resume)
+          $running = @(Get-Process mouseshare -ErrorAction SilentlyContinue)
+          Write-Host "mouseshare draait: $($running.Count) proces(sen)"
+          if ($running.Count -eq 0) { throw "mouseshare draait niet na de installatie" }
+          $p = Start-Process $setup -ArgumentList $args -PassThru
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); throw "tweede installatie bleef hangen (mouseshare nog open?)" }
+          if ($p.ExitCode -ne 0) { throw "tweede installatie mislukt: $($p.ExitCode)" }
+          Write-Host "opnieuw installeren terwijl mouseshare draaide: gelukt"
+          Get-Process mouseshare -ErrorAction SilentlyContinue | Stop-Process -Force
       - name: Show app log
         if: always()
         shell: bash

@@ -70,3 +70,18 @@ Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN mouseshare-logon /F"; F
 [Registry]
 ; The app itself writes this value when you tick "start at login"; remove it on uninstall.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "mouseshare"; Flags: uninsdeletevalue
+
+[Code]
+// Stop a running mouseshare first. It may run with administrator rights (the
+// task at login) or only in the system tray, and then Windows cannot close it
+// for us: setup said it was still open while you saw nothing.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  R: Integer;
+begin
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/End /TN mouseshare', '', SW_HIDE, ewWaitUntilTerminated, R);
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/End /TN mouseshare-logon', '', SW_HIDE, ewWaitUntilTerminated, R);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /t /im mouseshare.exe', '', SW_HIDE, ewWaitUntilTerminated, R);
+  Sleep(800);
+  Result := '';
+end;
