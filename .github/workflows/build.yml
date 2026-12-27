@@ -38,7 +38,9 @@ jobs:
         run: |
           $setup = (Get-ChildItem dist\*-windows-setup.exe | Select-Object -First 1).FullName
           $args = '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS=adminmode'
-          $p = Start-Process $setup -ArgumentList $args -PassThru -Wait
+          # (no -Wait: that also waits for the mouseshare setup starts afterwards)
+          $p = Start-Process $setup -ArgumentList $args -PassThru
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); throw "eerste installatie bleef hangen" }
           if ($p.ExitCode -ne 0) { throw "eerste installatie mislukt: $($p.ExitCode)" }
           Start-Sleep 8  # a silent install starts mouseshare again (--resume)
           $running = @(Get-Process mouseshare -ErrorAction SilentlyContinue)
