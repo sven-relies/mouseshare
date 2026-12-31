@@ -72,6 +72,27 @@ def _display_bounds():
     return [int(minx), int(miny), int(maxx), int(maxy)]
 
 
+_activity = {}  # IOKit functions and our activity assertion id, made on first use
+
+
+def _declare_user_activity():
+    """IOPMAssertionDeclareUserActivity: True if macOS accepted it."""
+    import ctypes
+    if not _activity:
+        cf = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        iokit = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/IOKit.framework/IOKit")
+        f = iokit.IOPMAssertionDeclareUserActivity
+        f.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+        f.restype = ctypes.c_int
+        _activity["f"] = f
+        _activity["name"] = cf.CFStringCreateWithCString(None, b"mouseshare", 0x08000100)  # UTF-8
+        _activity["id"] = ctypes.c_uint32(0)
+    a = _activity
+    return a["f"](a["name"], 0, ctypes.byref(a["id"])) == 0  # kIOPMUserActiveLocal
+
+
 def _bounds(w):
     b = w.get("kCGWindowBounds")
     if not b:
@@ -240,6 +261,13 @@ class MacPlatform:
             subprocess.run(["pmset", "displaysleepnow"])  # locks if "require password" is on
 
     def wake_display(self):
+        """Tells macOS the user is active: the display turns on (and stays on).
+        Moves we inject do not always wake a display that went to sleep."""
+        try:
+            if _declare_user_activity():
+                return
+        except Exception:
+            traceback.print_exc()
         subprocess.Popen(["caffeinate", "-u", "-t", "2"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

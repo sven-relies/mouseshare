@@ -814,6 +814,7 @@ class Client:
         self.on_window = on_window  # mirrored windows from the server: callable(msg), any thread
         self._link = None
         self._misses = 0        # failed connection attempts in a row (to try the other ports)
+        self._awake_at = 0.0    # when we last told the system the user is active
         self._pos = (0, 0)      # where the server put our cursor
         self._press = None      # (window, bounds) under the cursor when the left button went down
         self.mirrors = {}       # id -> MirrorSender: our windows shown on the server
@@ -839,6 +840,16 @@ class Client:
         link = self._link
         if link and self.connected:
             link.send(msg)
+
+    def _keep_awake(self, force=False):
+        """The mouse is here: wake the display if it went off (at most once a second)."""
+        now = time.time()
+        if force or now - self._awake_at >= 1.0:
+            self._awake_at = now
+            try:
+                self.p.wake_display()
+            except Exception as e:
+                print("scherm wekken mislukt: %r" % e)
 
     def _grab_window(self, link):
         """The server says: the window you are moving goes to my screen."""
@@ -992,6 +1003,7 @@ class Client:
                     if t == "m":
                         self._pos = (msg["x"], msg["y"])
                         inj.move(msg["x"], msg["y"])
+                        self._keep_awake()
                     elif t == "b":
                         if msg["b"] == "left" and msg["d"] and hasattr(self.p, "window_at"):
                             try:
@@ -1005,6 +1017,7 @@ class Client:
                         inj.key(msg["k"], msg["d"])
                     elif t == "enter":
                         self._pos = (msg["x"], msg["y"])
+                        self._keep_awake(force=True)
                         if msg.get("clip"):  # sent inline by version 1.0 servers
                             self.clip.handle({"t": "clip", "text": msg["clip"]})
                         inj.move(msg["x"], msg["y"])

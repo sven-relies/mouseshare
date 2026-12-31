@@ -1765,6 +1765,25 @@ class ImageFormats(unittest.TestCase):
         self.assertEqual(back.getpixel((2, 3)), (250, 1, 2))
 
 
+class WakeTheScreen(unittest.TestCase):
+    def test_arriving_and_moving_wake_the_display(self):
+        p = FakePlat()
+        c = Client(p, "127.0.0.1", 1, new_security(), log=lambda m: None, recv_dir=tempfile.mkdtemp())
+        c._keep_awake(force=True)          # the mouse arrives
+        self.assertEqual(p.wake_calls, 1)
+        for _ in range(50):                # moving: at most once a second
+            c._keep_awake()
+        self.assertEqual(p.wake_calls, 1)
+        c._awake_at -= 1.5
+        c._keep_awake()
+        self.assertEqual(p.wake_calls, 2)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Mac only")
+    def test_mac_tells_the_system_the_user_is_active(self):
+        import plat_mac
+        self.assertTrue(plat_mac._declare_user_activity())
+
+
 class PortTaken(unittest.TestCase):
     def test_server_moves_to_a_free_port(self):
         blocker = socket.socket()
